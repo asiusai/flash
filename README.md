@@ -7,7 +7,7 @@ Release and recovery behavior is described below and in the [VamOS documentation
 
 The app verifies openpilot's signed VamOS reference at `https://dist.asius.ai/openpilot/vamos.json`.
 It then selects the signed UFS factory manifest for that release.
-R2 stores content-addressed image blocks and the native openpilot archive.
+R2 stores content-addressed image blocks and the openpilot source payload.
 
 ## Deployment
 
@@ -67,7 +67,7 @@ Use `FLASH_CHOICE=base` for VamOS alone.
 The test records download, write, verification, and total flash times in its console output.
 Verify Linux startup separately after the browser completes.
 VamOS flashing replaces the OS and userdata, with or without openpilot. It preserves the dedicated identity partition.
-Openpilot is optional so users can install another fork.
+Openpilot is optional so users can install another fork. Its source builds on the device during the first startup.
 Manifest version 3 excludes identity storage from all normal erase and write operations.
 The flasher initializes the reserved range only when a valid old GPT has no identity partition.
 A blank GPT can mean an interrupted flash, so it never permits identity erasure.

@@ -27,7 +27,7 @@ const manifest: FlashManifestV3 = {
   optional_payloads: {
     openpilot: {
       label: 'vamOS + openpilot',
-      description: 'Prebuilt openpilot',
+      description: 'Openpilot source; builds on first startup',
       target: 'userdata',
       result: { size: 16384 },
       operations: [{ ...program, offset: 16384 }],
