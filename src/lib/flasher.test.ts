@@ -19,7 +19,7 @@ vi.mock('xz-decompress', () => ({ XzReadableStream: class { constructor(stream: 
 vi.mock('./persist', () => ({ initializePersist: vi.fn().mockResolvedValue(false) }))
 vi.mock('./uboot', () => ({
   loadBootManifest: vi.fn(), readNorBackup: vi.fn(), saveNorBackup: vi.fn(),
-  prepareUboot: vi.fn().mockResolvedValue({ changed: false, payload: new Uint8Array(4096) }),
+  prepareUboot: vi.fn().mockResolvedValue({ writes: [], bytes: 0, norSha256: 'hash' }),
   installUboot: boot,
 }))
 vi.mock('./manifest', () => {

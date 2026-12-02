@@ -116,10 +116,10 @@ export class BrowserFlasher {
         update({ phase: 'identify', detail: 'Checking boot firmware...', progress: 0 })
         const boot = await prepareUboot(nor, bootManifest, (url, size, hash) => downloadVerified(url, size, hash, onDownload))
         const bootStart = performance.now()
-        const detail = boot.changed ? 'Installing U-Boot...' : 'Verifying U-Boot...'
+        const detail = boot.bytes ? 'Installing boot firmware...' : 'Verifying boot firmware...'
         update({ phase: 'flash', detail, progress: 0 })
-        await installUboot(device, boot, (written) => update({ phase: 'flash', detail, progress: written / boot.payload.length }))
-        timings.push({ step: 'uboot', seconds: (performance.now() - bootStart) / 1000, bytes: boot.changed ? boot.payload.length : 0 })
+        await installUboot(device, boot, (written) => update({ phase: 'flash', detail, progress: written / boot.bytes }))
+        timings.push({ step: 'uboot', seconds: (performance.now() - bootStart) / 1000, bytes: boot.bytes })
         if (choice !== 'bootloader') await device.selectStorage(this.target)
       }
       if (choice !== 'bootloader') {

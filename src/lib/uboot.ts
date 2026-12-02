@@ -10,16 +10,21 @@ type Range = { offset: number; size: number }
 type Input = Range & { name: string; sha256: string }
 type Decoded = Range & { name: string; source: string; output_size: number; sha256: string }
 type Copy = Range & { source: string; target: number; xor: number }
+type Edit = { offset: number; before: string; after: string }
+// DEVCFG edits turn off the hypervisor's memory clear and reset, which repeats the firmware on every supply cycle.
+type Devcfg = Range & { edits: Edit[]; result_sha256: string }
+type Write = { offset: number; payload: Uint8Array }
 export type BootVariant = {
   label: string
   reads: Input[]
   decode: Decoded[]
   copies: Copy[]
   xbl: Range
+  devcfg: Devcfg
   template: { url: string; size: number; sha256: string }
   result_sha256: string
 }
-export type BootManifest = { manifest_version: 1; product: 'asius-v0'; nor_size: number; core_sha256: string; variants: BootVariant[] }
+export type BootManifest = { manifest_version: 2; product: 'asius-v0'; nor_size: number; core_sha256: string; variants: BootVariant[] }
 
 function requireValid(value: unknown, message: string): asserts value {
   if (!value) throw new Error(`U-Boot: ${message}`)
@@ -32,7 +37,7 @@ function hash(value: string) {
 }
 export function parseBootManifest(bytes: Uint8Array): BootManifest {
   const value = JSON.parse(new TextDecoder().decode(bytes)) as BootManifest
-  requireValid(value?.manifest_version === 1 && value.product === 'asius-v0' && value.nor_size === NOR_SIZE, 'unsupported firmware manifest')
+  requireValid(value?.manifest_version === 2 && value.product === 'asius-v0' && value.nor_size === NOR_SIZE, 'unsupported firmware manifest')
   hash(value.core_sha256)
   requireValid(Array.isArray(value.variants) && value.variants.length > 0 && value.variants.length <= 16, 'invalid firmware variants')
   for (const variant of value.variants) {
@@ -57,6 +62,22 @@ export function parseBootManifest(bytes: Uint8Array): BootManifest {
       range({ offset: 0, size: decoded.output_size }, 32 * 1024 * 1024)
       hash(decoded.sha256)
       sources.set(decoded.name, decoded.output_size)
+    }
+    const devcfg = variant.devcfg
+    const stock = variant.reads.find((input) => input.name === 'DEVCFG')!
+    hash(devcfg?.result_sha256)
+    requireValid(devcfg.offset === stock.offset && devcfg.size === stock.size && devcfg.offset % SECTOR === 0 && devcfg.result_sha256 !== stock.sha256, 'invalid DEVCFG change')
+    requireValid(Array.isArray(devcfg.edits) && devcfg.edits.length > 0 && devcfg.edits.length <= 4, 'invalid DEVCFG edits')
+    const changed: Range[] = []
+    for (const edit of devcfg.edits) {
+      requireValid([edit.before, edit.after].every((value) => typeof value === 'string' && /^(?:[a-f0-9]{2}){1,64}$/.test(value)) && edit.before.length === edit.after.length, 'invalid DEVCFG edit')
+      const size = edit.after.length / 2
+      range({ offset: edit.offset, size }, devcfg.size)
+      requireValid(
+        changed.every((r) => edit.offset >= r.offset + r.size || edit.offset + size <= r.offset),
+        'overlapping DEVCFG edits',
+      )
+      changed.push({ offset: edit.offset, size })
     }
     requireValid(Array.isArray(variant.copies) && variant.copies.length > 0 && variant.copies.length < 64, 'invalid firmware copies')
     const destinations: Range[] = []
@@ -118,13 +139,46 @@ async function decompress(bytes: Uint8Array, expected: number): Promise<Uint8Arr
   )
 }
 
-export async function prepareUboot(nor: Uint8Array, manifest: BootManifest, download = downloadVerified): Promise<{ offset: number; payload: Uint8Array; changed: boolean; norSha256: string }> {
+const bytes = (hex: string) => Uint8Array.from(hex.match(/../g)!, (pair) => parseInt(pair, 16))
+
+// An interrupted installation can leave some edits written, so each range holds its bytes from before or after.
+async function changedDevcfg(nor: Uint8Array, devcfg: Devcfg): Promise<Uint8Array> {
+  const result = nor.slice(devcfg.offset, devcfg.offset + devcfg.size)
+  for (const edit of devcfg.edits) {
+    const before = bytes(edit.before)
+    const after = bytes(edit.after)
+    requireValid(
+      before.every((byte, i) => result[edit.offset + i] === byte) || after.every((byte, i) => result[edit.offset + i] === byte),
+      'DEVCFG differs from the validated image',
+    )
+    result.set(after, edit.offset)
+  }
+  requireValid((await sha256(result)) === devcfg.result_sha256, 'generated DEVCFG differs from the validated image')
+  return result
+}
+
+// One write for each run of sectors that differs.
+function sectorWrites(offset: number, current: Uint8Array, target: Uint8Array): Write[] {
+  const writes: Range[] = []
+  for (let start = 0; start < target.length; start += SECTOR) {
+    if (target.subarray(start, start + SECTOR).every((byte, i) => current[start + i] === byte)) continue
+    const last = writes.at(-1)
+    if (last && last.offset + last.size === start) last.size += SECTOR
+    else writes.push({ offset: start, size: SECTOR })
+  }
+  return writes.map((r) => ({ offset: offset + r.offset, payload: target.slice(r.offset, r.offset + r.size) }))
+}
+
+export type PreparedBoot = { writes: Write[]; bytes: number; norSha256: string }
+
+export async function prepareUboot(nor: Uint8Array, manifest: BootManifest, download = downloadVerified): Promise<PreparedBoot> {
   const parts = norPartitions(nor)
   for (const variant of manifest.variants) {
     const xbl = parts.get('XBL')
     if (!xbl || xbl.offset !== variant.xbl.offset || xbl.size !== variant.xbl.size) continue
     const sources = new Map<string, Uint8Array>()
     let matches = true
+    let devcfg: Uint8Array | undefined
     for (const input of variant.reads) {
       const part = parts.get(input.name)
       if (!part || part.offset !== input.offset || (input.name !== 'XBL' ? part.size !== input.size : input.size > part.size)) {
@@ -132,39 +186,60 @@ export async function prepareUboot(nor: Uint8Array, manifest: BootManifest, down
         break
       }
       const data = nor.subarray(input.offset, input.offset + input.size)
-      // A current target image is accepted separately after checking every other boot partition.
-      if (input.name !== 'XBL' && (await sha256(data)) !== input.sha256) {
+      // A current XBL or DEVCFG is accepted after every other boot partition matches.
+      if (input.name === 'DEVCFG') {
+        try {
+          devcfg = await changedDevcfg(nor, variant.devcfg)
+        } catch {
+          matches = false
+          break
+        }
+      } else if (input.name !== 'XBL' && (await sha256(data)) !== input.sha256) {
         matches = false
         break
       }
       sources.set(input.name, data)
     }
     if (!matches) continue
+    const writes: Write[] = []
     const existing = nor.slice(xbl.offset, xbl.offset + variant.template.size)
-    if ((await sha256(existing)) === variant.result_sha256) return { offset: xbl.offset, payload: nor.slice(xbl.offset, xbl.offset + xbl.size), changed: false, norSha256: await sha256(nor) }
-    if ((await sha256(sources.get('XBL')!)) !== variant.reads.find((r) => r.name === 'XBL')!.sha256) continue
-    for (const decoded of variant.decode) {
-      const source = sources.get(decoded.source)!
-      const data = await decompress(source.subarray(decoded.offset, decoded.offset + decoded.size), decoded.output_size)
-      requireValid((await sha256(data)) === decoded.sha256, 'decompressed firmware hash mismatch')
-      sources.set(decoded.name, data)
+    if ((await sha256(existing)) !== variant.result_sha256) {
+      const template = await download(variant.template.url, variant.template.size, variant.template.sha256)
+      const payload = new Uint8Array(template)
+      for (const copy of variant.copies) {
+        requireValid(
+          payload.subarray(copy.target, copy.target + copy.size).every((byte) => byte === 0),
+          'template contains device firmware',
+        )
+      }
+      if ((await sha256(sources.get('XBL')!)) === variant.reads.find((r) => r.name === 'XBL')!.sha256) {
+        for (const decoded of variant.decode) {
+          const source = sources.get(decoded.source)!
+          const data = await decompress(source.subarray(decoded.offset, decoded.offset + decoded.size), decoded.output_size)
+          requireValid((await sha256(data)) === decoded.sha256, 'decompressed firmware hash mismatch')
+          sources.set(decoded.name, data)
+        }
+        for (const copy of variant.copies) {
+          const source = sources.get(copy.source)!
+          for (let i = 0; i < copy.size; i++) payload[copy.target + i] = source[copy.offset + i] ^ copy.xor
+        }
+        requireValid((await sha256(payload)) === variant.result_sha256, 'generated firmware differs from the validated image')
+      } else {
+        // Another U-Boot build, or an interrupted installation: the device firmware
+        // ranges can already be in place. The signed result hash decides.
+        for (const copy of variant.copies) payload.set(existing.subarray(copy.target, copy.target + copy.size), copy.target)
+        if ((await sha256(payload)) !== variant.result_sha256) continue
+      }
+      // Match the CLI: program the complete XBL, including its original tail.
+      // This preserves board data even when the programmer rounds erase blocks.
+      const complete = nor.slice(xbl.offset, xbl.offset + xbl.size)
+      complete.set(payload)
+      writes.push({ offset: xbl.offset, payload: complete })
     }
-    const template = await download(variant.template.url, variant.template.size, variant.template.sha256)
-    const payload = new Uint8Array(template)
-    for (const copy of variant.copies) {
-      requireValid(
-        payload.subarray(copy.target, copy.target + copy.size).every((byte) => byte === 0),
-        'template contains device firmware',
-      )
-      const source = sources.get(copy.source)!
-      for (let i = 0; i < copy.size; i++) payload[copy.target + i] = source[copy.offset + i] ^ copy.xor
-    }
-    requireValid((await sha256(payload)) === variant.result_sha256, 'generated firmware differs from the validated image')
-    const complete = nor.slice(xbl.offset, xbl.offset + xbl.size)
-    complete.set(payload)
+    writes.push(...sectorWrites(variant.devcfg.offset, sources.get('DEVCFG')!, devcfg!))
     const expectedNor = nor.slice()
-    expectedNor.set(complete, xbl.offset)
-    return { offset: xbl.offset, payload: complete, changed: true, norSha256: await sha256(expectedNor) }
+    for (const write of writes) expectedNor.set(write.payload, write.offset)
+    return { writes, bytes: writes.reduce((total, write) => total + write.payload.length, 0), norSha256: await sha256(expectedNor) }
   }
   throw new Error('This boot firmware revision is not supported. Nothing was written.')
 }
@@ -206,13 +281,13 @@ export async function readNorBackup(device: QdlDevice): Promise<Uint8Array> {
   return nor
 }
 
-export async function installUboot(device: QdlDevice, prepared: Awaited<ReturnType<typeof prepareUboot>>, onProgress: (written: number) => void): Promise<void> {
+export async function installUboot(device: QdlDevice, prepared: PreparedBoot, onProgress: (written: number) => void): Promise<void> {
   if (device.storageLabel !== NOR_TARGET.label) await device.selectStorage(NOR_TARGET)
-  if (prepared.changed) {
-    // Match the CLI: program the complete XBL, including its original tail.
-    // This preserves board data even when the programmer rounds erase blocks.
-    await device.program(prepared.offset, prepared.payload, onProgress)
+  let done = 0
+  for (const write of prepared.writes) {
+    await device.program(write.offset, write.payload, (written) => onProgress(done + written))
+    await device.verify(write.offset, write.payload.length, await sha256(write.payload))
+    done += write.payload.length
   }
-  await device.verify(prepared.offset, prepared.payload.length, await sha256(prepared.payload))
   await device.verify(0, NOR_SIZE, prepared.norSha256)
 }

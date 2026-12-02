@@ -88,7 +88,12 @@ USB 2 or USB 3 comes from the active bulk endpoint packet sizes, not the device'
 Signed firmware recipes accept known boot-chain revisions only.
 The browser reconstructs retained firmware from the connected board.
 Public templates contain U-Boot and image headers, with device firmware ranges zeroed.
-Only XBL changes. Its original trailing bytes and every other NOR partition remain unchanged.
+XBL changes, and two DEVCFG sectors change. XBL's original trailing bytes and every other NOR byte remain unchanged.
+The DEVCFG edits set `hyp_secure_mor_enabled` to zero and replace one segment digest. Each recipe signs the exact bytes and the result hash.
+This stops the hypervisor's memory clear and hard reset, which repeated the firmware on every supply cycle.
+A board that already has either change receives only the missing one.
+The recipe also completes another VamOS U-Boot build and an interrupted installation: the device firmware ranges stay in place, and the signed result hash decides.
+VamOS installs the same recipe by itself after an OS update.
 This does not install a different Radxa boot-firmware baseline.
 
 `vamos/tools/build/package_uboot.py` generates recipes from private reference NOR backups and a built U-Boot core.
