@@ -492,12 +492,12 @@ function LinuxUnbind({ onNext }) {
 }
 
 // WebUSB connection screen - shows while waiting for user to select device
-function FlashOption({ children, checked, onChange, disabled = false }) {
+function FlashOption({ children, checked, onChange }) {
   return (
-    <label className={`flex items-center justify-between gap-6 px-5 py-4 ${disabled ? 'opacity-40' : 'cursor-pointer hover:bg-white/60'}`}>
+    <label className="flex items-center justify-between gap-6 px-5 py-4 cursor-pointer hover:bg-white/60">
       <span className="text-lg font-medium">{children}</span>
       <span className="relative flex shrink-0">
-        <input type="checkbox" className="peer absolute inset-0 z-10 h-full w-full cursor-pointer opacity-0 disabled:cursor-default" checked={checked} disabled={disabled} onChange={e => onChange(e.target.checked)} />
+        <input type="checkbox" className="peer absolute inset-0 z-10 h-full w-full cursor-pointer opacity-0" checked={checked} onChange={e => onChange(e.target.checked)} />
         <span className="h-7 w-12 rounded-full bg-gray-300 transition-colors peer-checked:bg-[#51ff00] peer-focus-visible:ring-2 peer-focus-visible:ring-black peer-focus-visible:ring-offset-2" />
         <span className="absolute left-1 top-1 h-5 w-5 rounded-full bg-white shadow-xs transition-transform peer-checked:translate-x-5" />
       </span>
@@ -505,7 +505,7 @@ function FlashOption({ children, checked, onChange, disabled = false }) {
   )
 }
 
-function WebUSBConnect({ onConnect, ready, flashVamos, setFlashVamos, flashUboot, setFlashUboot, installOpenpilot, setInstallOpenpilot }) {
+function WebUSBConnect({ onConnect, ready, flashVamos, setFlashVamos, flashUboot, setFlashUboot }) {
   return (
     <div className="wizard-screen flex flex-col items-center justify-center h-full gap-6 p-8">
       <div className="p-8 rounded-full bg-yellow-500">
@@ -520,7 +520,6 @@ function WebUSBConnect({ onConnect, ready, flashVamos, setFlashVamos, flashUboot
       <div className="w-full max-w-md text-left space-y-3">
         <div className="overflow-hidden rounded-2xl border border-gray-300 bg-white/40 divide-y divide-gray-200">
           <FlashOption checked={flashVamos} onChange={setFlashVamos}>Flash VamOS</FlashOption>
-          <FlashOption checked={flashVamos && installOpenpilot} disabled={!flashVamos} onChange={setInstallOpenpilot}>Flash openpilot</FlashOption>
           <FlashOption checked={flashUboot} onChange={setFlashUboot}>Flash U-Boot</FlashOption>
         </div>
         {!flashVamos && <p className="text-sm text-gray-500">U-Boot alone preserves recordings, settings, and device identity.</p>}
@@ -528,7 +527,7 @@ function WebUSBConnect({ onConnect, ready, flashVamos, setFlashVamos, flashUboot
       </div>
       <button
         disabled={!ready || (!flashVamos && !flashUboot)}
-        onClick={() => onConnect(flashVamos ? installOpenpilot ? 'openpilot' : 'base' : 'bootloader')}
+        onClick={() => onConnect(flashVamos ? 'base' : 'bootloader')}
         className="px-8 py-3 text-xl font-semibold rounded-full bg-[#51ff00] hover:bg-[#45e000] active:bg-[#3acc00] text-black transition-colors disabled:opacity-50"
       >
         {ready ? 'Connect' : 'Preparing release...'}
@@ -646,7 +645,6 @@ export default function Flash() {
   const [bootOnly, setBootOnly] = useState(false)
   const [stats, setStats] = useState({})
   const [flashVamos, setFlashVamos] = useSavedOption('flash-vamos', true)
-  const [installOpenpilot, setInstallOpenpilot] = useSavedOption('flash-openpilot', true)
   const [flashUboot, setFlashUboot] = useSavedOption('flash-uboot', false)
 
   const qdlManager = useRef(null)
@@ -794,7 +792,7 @@ export default function Flash() {
     return (
       <div className="relative h-full">
         <Stepper steps={wizardSteps} currentStep={wizardStep} onStepClick={handleWizardBack} />
-        <WebUSBConnect onConnect={handleWebUSBConnect} ready={ready} flashVamos={flashVamos} setFlashVamos={setFlashVamos} flashUboot={flashUboot} setFlashUboot={setFlashUboot} installOpenpilot={installOpenpilot} setInstallOpenpilot={setInstallOpenpilot} />
+        <WebUSBConnect onConnect={handleWebUSBConnect} ready={ready} flashVamos={flashVamos} setFlashVamos={setFlashVamos} flashUboot={flashUboot} setFlashUboot={setFlashUboot} />
       </div>
     )
   }

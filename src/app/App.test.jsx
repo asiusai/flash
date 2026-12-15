@@ -30,43 +30,33 @@ test('remembers all flash options and supports U-Boot alone through Connect', ()
   const toggle = screen.getByRole('checkbox', { name: 'Flash U-Boot' })
   expect(toggle).not.toBeChecked()
   fireEvent.click(toggle)
-  fireEvent.click(screen.getByRole('checkbox', { name: 'Flash openpilot' }))
   fireEvent.click(screen.getByRole('checkbox', { name: 'Flash VamOS' }))
   expect(localStorage.getItem('flash-uboot')).toBe('1')
   expect(localStorage.getItem('flash-vamos')).toBe('0')
-  expect(localStorage.getItem('flash-openpilot')).toBe('0')
   cleanup()
   connectScreen()
   expect(screen.getByRole('checkbox', { name: 'Flash U-Boot' })).toBeChecked()
   expect(screen.getByRole('checkbox', { name: 'Flash VamOS' })).not.toBeChecked()
-  expect(screen.getByRole('checkbox', { name: 'Flash openpilot' })).not.toBeChecked()
-  expect(screen.getByRole('checkbox', { name: 'Flash openpilot' })).toBeDisabled()
   expect(screen.queryByRole('button', { name: 'Update U-Boot only' })).not.toBeInTheDocument()
   fireEvent.click(screen.getAllByRole('button', { name: 'Connect', exact: true }).at(-1))
   expect(start).toHaveBeenCalledWith('bootloader', true)
 })
 
-test('full installation includes openpilot and omits U-Boot by default', () => {
+test('installs VamOS and omits U-Boot by default', () => {
   connectScreen()
+  expect(screen.getAllByRole('checkbox')).toHaveLength(2)
+  expect(screen.getByRole('checkbox', { name: 'Flash VamOS' })).toBeChecked()
   fireEvent.click(screen.getAllByRole('button', { name: 'Connect', exact: true }).at(-1))
-  expect(start).toHaveBeenCalledWith('openpilot', false)
+  expect(start).toHaveBeenCalledWith('base', false)
 })
 
-test('prevents an empty selection and excludes openpilot when VamOS is off', () => {
+test('prevents an empty selection', () => {
   connectScreen()
   fireEvent.click(screen.getByRole('checkbox', { name: 'Flash VamOS' }))
-  expect(screen.getByRole('checkbox', { name: 'Flash openpilot' })).not.toBeChecked()
   expect(screen.getAllByRole('button', { name: 'Connect', exact: true }).at(-1)).toBeDisabled()
   fireEvent.click(screen.getByRole('checkbox', { name: 'Flash U-Boot' }))
   fireEvent.click(screen.getAllByRole('button', { name: 'Connect', exact: true }).at(-1))
   expect(start).toHaveBeenCalledWith('bootloader', true)
-})
-
-test('can install VamOS without openpilot', () => {
-  connectScreen()
-  fireEvent.click(screen.getByRole('checkbox', { name: 'Flash openpilot' }))
-  fireEvent.click(screen.getAllByRole('button', { name: 'Connect', exact: true }).at(-1))
-  expect(start).toHaveBeenCalledWith('base', false)
 })
 
 test('shows elapsed time, measured write speed, USB link, and final duration', () => {
@@ -102,7 +92,6 @@ test('works when localStorage is blocked', () => {
   const set = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('blocked') })
   try {
     connectScreen()
-    fireEvent.click(screen.getByRole('checkbox', { name: 'Flash openpilot' }))
     fireEvent.click(screen.getAllByRole('button', { name: 'Connect', exact: true }).at(-1))
     expect(start).toHaveBeenCalledWith('base', false)
   } finally { get.mockRestore(); set.mockRestore() }

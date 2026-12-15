@@ -3,13 +3,13 @@ import type { FlashStatus } from '../types'
 import { BrowserFlasher } from './flasher'
 import { STORAGE_TARGETS } from './qdl'
 
-const { device, download, boot } = vi.hoisted(() => ({
+const { device, download, boot, manifestUrls } = vi.hoisted(() => ({
   device: {
     serial: 'test', usbConnection: 'USB 3', writeBytesPerSecond: undefined as number | undefined,
     connect: vi.fn(), program: vi.fn(), erase: vi.fn(), verify: vi.fn(),
     close: vi.fn(), reset: vi.fn(), selectStorage: vi.fn(), getStorageInfo: vi.fn(),
   },
-  download: vi.fn(), boot: vi.fn(),
+  download: vi.fn(), boot: vi.fn(), manifestUrls: [] as string[],
 }))
 vi.mock('./qdl', async importOriginal => ({
   ...await importOriginal<typeof import('./qdl')>(),
@@ -26,11 +26,9 @@ vi.mock('./manifest', () => {
   const chunk = { operation: 'program', offset: 0, size: 4096, sha256: 'hash', compressed_size: 4096, compressed_sha256: 'hash', url: 'chunk' }
   return {
     compatibleStorage: () => true, sha256: async () => 'hash', downloadVerified: download,
-    loadSignedVamosVersion: async () => 'test',
-    loadSignedManifest: async () => ({
+    loadSignedManifest: async (url: string) => (manifestUrls.push(url), {
       sector_size: 4096, version: 'test', programmer: { url: 'programmer' }, persist: {},
-      base: { image: { size: 8192 }, operations: [{ operation: 'erase', offset: 0, size: 8192 }, chunk] },
-      optional_payloads: { openpilot: { operations: [{ ...chunk, offset: 4096 }] } },
+      base: { image: { size: 8192 }, operations: [{ operation: 'erase', offset: 0, size: 8192 }, chunk, { ...chunk, offset: 4096 }] },
     }),
   }
 })
@@ -39,6 +37,7 @@ const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 beforeEach(() => {
   vi.useFakeTimers()
   vi.clearAllMocks()
+  manifestUrls.length = 0
   vi.stubGlobal('navigator', { usb: {} })
   // Keep stream IO out of the simulated clock; chunk validation has its own tests.
   vi.stubGlobal('Response', class { async arrayBuffer() { return new ArrayBuffer(4096) } })
@@ -72,9 +71,15 @@ async function prepare() {
   return { statuses, flasher }
 }
 
+test('loads the latest signed VamOS manifest for the storage type', async () => {
+  const { statuses } = await prepare()
+  expect(manifestUrls).toEqual(['https://dist.asius.ai/vamos/flash-ufs.json'])
+  expect(statuses.at(-1)).toMatchObject({ phase: 'ready', version: 'test' })
+})
+
 test('keeps block operations under one status and freezes the full timer after reset', async () => {
   const { statuses, flasher } = await prepare()
-  const running = flasher.run('openpilot')
+  const running = flasher.run('base')
   await vi.advanceTimersByTimeAsync(4000)
   expect(statuses.at(-1)?.elapsedSeconds).toBeUndefined()
   await vi.advanceTimersByTimeAsync(1500)
@@ -122,13 +127,13 @@ test('U-Boot-only verification leaves UFS alone and has no invented write speed'
 })
 
 
-test.each([['base', false], ['base', true], ['openpilot', false], ['openpilot', true], ['bootloader', true]] as const)('flashes %s with U-Boot %s', async (choice, uboot) => {
+test.each([['base', false], ['base', true], ['bootloader', true]] as const)('flashes %s with U-Boot %s', async (choice, uboot) => {
   const { statuses, flasher } = await prepare()
   const running = flasher.run(choice, uboot)
   await vi.advanceTimersByTimeAsync(12000)
   await running
   expect(statuses.at(-1)?.phase).toBe('done')
   expect(boot).toHaveBeenCalledTimes(uboot ? 1 : 0)
-  expect(device.program.mock.calls.map(call => call[0])).toEqual(choice === 'bootloader' ? [] : choice === 'base' ? [0] : [0, 4096])
+  expect(device.program.mock.calls.map(call => call[0])).toEqual(choice === 'bootloader' ? [] : [0, 4096])
   expect(device.erase).toHaveBeenCalledTimes(choice === 'bootloader' ? 0 : 1)
 })

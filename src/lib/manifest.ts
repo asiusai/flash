@@ -68,16 +68,6 @@ export function parseManifest(bytes: Uint8Array): FlashManifest {
   assert(isRecord(value.base.image), 'missing base image metadata')
   assert(positiveInteger(value.base.image.size) && value.base.image.size % value.sector_size === 0, 'invalid image size')
   assert(Array.isArray(value.base.operations) && value.base.operations.length > 0, 'missing base operations')
-  assert(isRecord(value.optional_payloads), 'missing optional payloads')
-  assert(isRecord(value.optional_payloads.openpilot), 'missing openpilot payload')
-  const openpilot = value.optional_payloads.openpilot
-  assert(openpilot.target === 'userdata', 'invalid openpilot payload target')
-  assert(typeof openpilot.label === 'string' && openpilot.label.length > 0, 'invalid openpilot payload label')
-  assert(typeof openpilot.description === 'string' && openpilot.description.length > 0, 'invalid openpilot payload description')
-  assert(isRecord(openpilot.result), 'missing openpilot payload result')
-  assert(positiveInteger(openpilot.result.size) && openpilot.result.size % value.sector_size === 0, 'invalid openpilot result size')
-  assert(Array.isArray(openpilot.operations) && openpilot.operations.length > 0, 'missing openpilot payload operations')
-
   const diskSize = value.base.image.size as number
   assert(isRecord(value.persist), 'missing persist protection')
   const { offset, size } = value.persist
@@ -85,34 +75,21 @@ export function parseManifest(bytes: Uint8Array): FlashManifest {
   const baseOperations = value.base.operations.map((operation) => parseOperation(operation, value.sector_size as number, diskSize))
   assert(baseOperations[0].operation === 'erase' && baseOperations[0].offset === 0 && baseOperations[0].size === offset, 'base must erase before persist')
   assert(baseOperations[1]?.operation === 'erase' && baseOperations[1].offset === offset + size && baseOperations[1].size === diskSize - offset - size, 'base must erase after persist')
-  const openpilotOperations = openpilot.operations.map((operation) => parseOperation(operation, value.sector_size as number, diskSize))
 
-  for (const operation of [...baseOperations, ...openpilotOperations]) {
+  for (const operation of baseOperations) {
     assert(operation.offset >= offset + size || operation.offset + operation.size <= offset, 'operation overlaps persist')
   }
 
+  // Older manifests can carry optional payloads. The flasher ignores them.
+  const { optional_payloads: _ignored, ...common } = value
   return {
-    ...(value as Omit<FlashManifestV3, 'base' | 'optional_payloads' | 'storage_profiles'>),
+    ...(common as Omit<FlashManifestV3, 'base' | 'storage_profiles'>),
     base: {
       image: value.base.image as FlashManifestV3['base']['image'],
       operations: baseOperations,
     },
-    optional_payloads: {
-      openpilot: {
-        ...(openpilot as Omit<FlashManifestV3['optional_payloads']['openpilot'], 'operations'>),
-        operations: openpilotOperations,
-      },
-    },
     storage_profiles: storageProfiles,
   }
-}
-
-export function parseVamosVersion(bytes: Uint8Array): string {
-  const value: unknown = JSON.parse(new TextDecoder().decode(bytes))
-  if (!isRecord(value) || typeof value.version !== 'string' || !/^\d+\.\d+(?:\.\d+)?$/.test(value.version)) {
-    throw new Error('Invalid signed vamOS release pointer')
-  }
-  return value.version
 }
 
 export async function verifySignature(payload: Uint8Array, signature: Uint8Array, publicKey = productionKey): Promise<void> {
@@ -142,10 +119,6 @@ export async function loadSignedBytes(url: string): Promise<Uint8Array> {
 export async function loadSignedManifest(url: string): Promise<FlashManifest> {
   const payload = await loadSignedBytes(url)
   return parseManifest(payload)
-}
-
-export async function loadSignedVamosVersion(url: string): Promise<string> {
-  return parseVamosVersion(await loadSignedBytes(url))
 }
 
 export function compatibleStorage(info: StorageInfo, imageSize: number, sectorSize: number): boolean {

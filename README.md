@@ -1,13 +1,13 @@
 # Asius browser flasher
 
-Based on [commaai/flash](https://github.com/commaai/flash), with the upstream wizard layout.
+Third-party sources and licences are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 `https://flash.asius.ai` installs VamOS with WebUSB.
 Release and recovery behavior is described below and in the [VamOS documentation](https://github.com/asiusai/vamos).
 
-The app verifies openpilot's signed VamOS reference at `https://dist.asius.ai/openpilot/vamos.json`.
-It then selects the signed UFS factory manifest for that release.
-R2 stores content-addressed image blocks and the openpilot source payload.
+The app loads the signed latest UFS factory manifest at `https://dist.asius.ai/vamos/flash-ufs.json`.
+Each release also has a fixed manifest at `https://dist.asius.ai/vamos/releases/<version>/flash-ufs.json`.
+R2 stores content-addressed image blocks.
 
 ## Deployment
 
@@ -59,23 +59,23 @@ Set `FLASH_VERIFY_SHA256` to verify the first storage sector against a known dig
 This test erases the selected device and installs the selected factory image:
 
 ```sh
-FLASH_URL=https://flash.asius.ai FLASH_CHOICE=openpilot \
+FLASH_URL=https://flash.asius.ai FLASH_CHOICE=base \
   bun run device-smoke
 ```
 
-Use `FLASH_CHOICE=base` for VamOS alone.
 The test records download, write, verification, and total flash times in its console output.
 Verify Linux startup separately after the browser completes.
-VamOS flashing replaces the OS and userdata, with or without openpilot. It preserves the dedicated identity partition.
-Openpilot is optional so users can install another fork. Its source builds on the device during the first startup.
+VamOS flashing replaces the OS and userdata. It preserves the dedicated identity partition.
+The factory image contains VamOS only. Install other software later from the Asius app.
+Older manifests can contain optional payloads. The flasher ignores them.
 Manifest version 3 excludes identity storage from all normal erase and write operations.
 The flasher initializes the reserved range only when a valid old GPT has no identity partition.
 A blank GPT can mean an interrupted flash, so it never permits identity erasure.
 
 ## Optional U-Boot installation
 
-The three flash options persist in localStorage. VamOS and openpilot default to on; U-Boot defaults to off.
-Disable VamOS to flash U-Boot alone. This preserves UFS and excludes openpilot, which requires the VamOS factory image.
+The two flash options persist in localStorage. VamOS defaults to on; U-Boot defaults to off.
+Disable VamOS to flash U-Boot alone. This preserves UFS.
 The browser saves a verified 32 MiB NOR backup in IndexedDB before changing U-Boot.
 
 The timer starts after USB selection and includes programmer startup, backups, downloads, writes, verification, and reset.

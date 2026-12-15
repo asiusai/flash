@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest'
-import { compatibleStorage, parseManifest, parseVamosVersion } from './manifest'
+import { compatibleStorage, parseManifest } from './manifest'
 import type { FlashManifestV3, StorageInfo } from '../types'
 
 const hash = 'a'.repeat(64)
@@ -24,15 +24,6 @@ const manifest: FlashManifestV3 = {
     image: { size: 32768 },
     operations: [{ offset: 0, size: 24576, operation: 'erase' }, { offset: 28672, size: 4096, operation: 'erase' }, program],
   },
-  optional_payloads: {
-    openpilot: {
-      label: 'vamOS + openpilot',
-      description: 'Openpilot source; builds on first startup',
-      target: 'userdata',
-      result: { size: 16384 },
-      operations: [{ ...program, offset: 16384 }],
-    },
-  },
   programmer: { size: 10, sha256: hash, url: 'https://dist.asius.ai/programmer.bin' },
   storage_profiles: [
     {
@@ -48,17 +39,17 @@ const manifest: FlashManifestV3 = {
 }
 
 describe('flash manifest', () => {
-  test('reads the factory release version from the signed vamOS pointer', () => {
-    expect(parseVamosVersion(new TextEncoder().encode(JSON.stringify({ version: '18.5', manifest_version: 1 })))).toBe('18.5')
-    expect(() => parseVamosVersion(new TextEncoder().encode(JSON.stringify({ version: '../latest' })))).toThrow('release pointer')
-  })
-
-  test('accepts common base and optional openpilot operations', () => {
+  test('accepts base operations', () => {
     const parsed = parseManifest(new TextEncoder().encode(JSON.stringify(manifest)))
     expect(parsed.product).toBe('asius-v0')
-    if (parsed.manifest_version !== 3) throw new Error('expected current manifest')
     expect(parsed.base.operations).toHaveLength(3)
-    expect(parsed.optional_payloads.openpilot.operations).toHaveLength(1)
+  })
+
+  test('ignores optional payloads in older manifests', () => {
+    const older = { ...manifest, optional_payloads: { extra: { target: 'userdata', operations: [{ ...program, offset: 24576 }] } } }
+    const parsed = parseManifest(new TextEncoder().encode(JSON.stringify(older)))
+    expect(parsed).not.toHaveProperty('optional_payloads')
+    expect(parsed.base.operations).toHaveLength(3)
   })
 
   test('rejects NVMe geometry and legacy manifests', () => {
@@ -72,15 +63,15 @@ describe('flash manifest', () => {
     expect(() => parseManifest(new TextEncoder().encode(JSON.stringify(invalid)))).toThrow('before persist')
   })
 
-  test('rejects optional writes into persist', () => {
+  test('rejects writes into persist', () => {
     const invalid = structuredClone(manifest)
-    invalid.optional_payloads.openpilot.operations = [{ ...program, offset: 24576, size: 4096 }]
+    invalid.base.operations[2] = { ...program, offset: 24576, size: 4096 }
     expect(() => parseManifest(new TextEncoder().encode(JSON.stringify(invalid)))).toThrow('overlaps persist')
   })
 
   test('rejects an operation beyond the target disk', () => {
     const invalid = structuredClone(manifest)
-    invalid.optional_payloads.openpilot.operations[0].offset = 28672
+    invalid.base.operations[2].offset = 28672
     expect(() => parseManifest(new TextEncoder().encode(JSON.stringify(invalid)))).toThrow('exceeds')
   })
 

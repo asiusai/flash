@@ -1,15 +1,13 @@
 import { XzReadableStream } from 'xz-decompress'
 import type { FlashChoice, FlashManifest, FlashOperation, FlashStatus } from '../types'
-import { compatibleStorage, downloadVerified, loadSignedManifest, loadSignedVamosVersion, sha256 } from './manifest'
+import { compatibleStorage, downloadVerified, loadSignedManifest, sha256 } from './manifest'
 import { NOR_TARGET, QdlDevice, type StorageTarget } from './qdl'
 import { initializePersist } from './persist'
 import type { DownloadTiming } from './manifest'
 import { installUboot, loadBootManifest, prepareUboot, readNorBackup, saveNorBackup } from './uboot'
 
-const VAMOS_MANIFEST_URL = 'https://dist.asius.ai/openpilot/vamos.json'
-
-export function factoryReleaseUrl(version: string, target: StorageTarget): string {
-  return `https://dist.asius.ai/vamos/releases/${version}/flash-${target.label.toLowerCase()}.json`
+export function latestManifestUrl(target: StorageTarget): string {
+  return `https://dist.asius.ai/vamos/flash-${target.label.toLowerCase()}.json`
 }
 
 function errorMessage(error: unknown): string {
@@ -55,13 +53,13 @@ export class BrowserFlasher {
       if (!navigator.usb) throw new Error('Use Chrome or Edge on a desktop computer with WebUSB support.')
       this.onStatus({ phase: 'release', detail: 'Preparing release...', progress: 0 })
       const localManifest = import.meta.env.DEV ? import.meta.env.VITE_FLASH_MANIFEST_URL : undefined
-      const url = localManifest || factoryReleaseUrl(await loadSignedVamosVersion(VAMOS_MANIFEST_URL), target)
+      const url = localManifest || latestManifestUrl(target)
       const manifest = await loadSignedManifest(url)
       if (manifest.sector_size !== target.sectorSize) throw new Error('The release does not match the selected storage type')
       const programmer = await downloadVerified(manifest.programmer.url, manifest.programmer.size, manifest.programmer.sha256)
       this.manifest = manifest
       this.programmer = programmer
-      this.onStatus({ phase: 'ready', detail: 'Ready to flash', progress: 0, supportsBaseOnly: true, version: manifest.version })
+      this.onStatus({ phase: 'ready', detail: 'Ready to flash', progress: 0, version: manifest.version })
     } catch (error) {
       this.onStatus({ phase: 'error', detail: 'Release unavailable', progress: 0, error: errorMessage(error) })
     }
@@ -130,7 +128,7 @@ export class BrowserFlasher {
       if (choice !== 'bootloader' && (await initializePersist(device, manifest.sector_size, manifest.persist))) {
         await device.erase(manifest.persist.offset, manifest.persist.size)
       }
-      const operations = choice === 'bootloader' ? [] : [...manifest.base.operations, ...(choice === 'openpilot' ? manifest.optional_payloads.openpilot.operations : [])]
+      const operations = choice === 'bootloader' ? [] : manifest.base.operations
       const bytesTotal = operations.reduce((sum, op) => sum + (op.operation === 'program' ? op.size : 0), 0)
       // Downloads, writes, and verification alternate for each block. Show the
       // overall installation instead of flashing between these brief operations.

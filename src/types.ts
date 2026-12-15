@@ -39,15 +39,6 @@ export type FlashManifestV3 = FlashManifestCommon & {
   }
   persist: { offset: number; size: number }
   manifest_version: 3
-  optional_payloads: {
-    openpilot: {
-      description: string
-      label: string
-      operations: FlashOperation[]
-      result: { size: number }
-      target: 'userdata'
-    }
-  }
 }
 
 export type FlashManifest = FlashManifestV3
@@ -65,14 +56,13 @@ export type StorageInfo = {
 
 export type FlashPhase = 'ready' | 'release' | 'connect' | 'identify' | 'flash' | 'reboot' | 'done' | 'error'
 
-export type FlashChoice = 'openpilot' | 'base' | 'bootloader'
+export type FlashChoice = 'base' | 'bootloader'
 
 export type FlashStatus = {
   phase: FlashPhase
   detail: string
   progress: number
   serial?: string
-  supportsBaseOnly?: boolean
   version?: string
   elapsedSeconds?: number
   writeSeconds?: number

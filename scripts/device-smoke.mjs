@@ -2,8 +2,8 @@ import { chromium } from 'playwright'
 import { resolve } from 'node:path'
 
 const url = process.env.FLASH_URL ?? 'https://flash.asius.ai'
-const choice = process.env.FLASH_CHOICE ?? 'openpilot'
-if (!['openpilot', 'base', 'bootloader'].includes(choice)) throw new Error(`Unsupported FLASH_CHOICE: ${choice}`)
+const choice = process.env.FLASH_CHOICE ?? 'base'
+if (!['base', 'bootloader'].includes(choice)) throw new Error(`Unsupported FLASH_CHOICE: ${choice}`)
 const storage = 'UFS'
 const executablePath = process.env.CHROMIUM_EXECUTABLE_PATH
 const browser = await chromium.launch({
@@ -49,7 +49,6 @@ try {
   if (await page.getByRole('heading', { name: 'Unbind from qcserial' }).count()) {
     await page.getByRole('button', { name: 'Done', exact: true }).click()
   }
-  await page.getByRole('checkbox', { name: 'Flash openpilot' }).setChecked(choice === 'openpilot')
   await page.getByRole('checkbox', { name: 'Flash VamOS' }).setChecked(choice !== 'bootloader')
   await page.getByRole('checkbox', { name: 'Flash U-Boot' }).setChecked(choice === 'bootloader' || process.env.FLASH_UBOOT === '1')
   await page
