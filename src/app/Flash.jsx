@@ -111,35 +111,37 @@ ${consoleLogs.slice(-30).map(l => `[${l.time}] [${l.level}] ${l.message}`).join(
   }
 
   return (
-    <div className="mt-6 w-full max-w-xl mx-4 p-4 bg-gray-100 rounded-lg text-left text-sm overflow-hidden">
-      <div className="flex justify-between items-start mb-3 gap-2">
+    <div className="mt-4 w-full max-w-xl mx-4 p-4 bg-gray-100 rounded-lg text-left text-sm shrink-0">
+      <div className="flex justify-between items-center mb-3 gap-2">
         <p className="text-gray-600 text-sm">
           Copy this debug info and paste it in{' '}
           <a href="https://discord.asius.ai" target="_blank" rel="noopener noreferrer" className="text-blue-500 hover:underline">Discord</a>
           {' '}or{' '}
           <a href="https://github.com/asiusai/flash/issues/new" target="_blank" rel="noopener noreferrer" className="text-blue-500 hover:underline">GitHub Issues</a>.
         </p>
-        {onClose && (
+        <div className="flex items-center gap-2 shrink-0">
           <button
-            onClick={onClose}
-            className="text-gray-400 hover:text-gray-600 shrink-0"
-            title="Hide debug info"
+            onClick={handleCopy}
+            className="px-3 py-1 bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium rounded-sm transition-colors"
           >
-            <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
-            </svg>
+            {copied ? 'Copied!' : 'Copy Debug Info'}
           </button>
-        )}
+          {onClose && (
+            <button
+              onClick={onClose}
+              className="text-gray-400 hover:text-gray-600 shrink-0"
+              title="Hide debug info"
+            >
+              <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
+              </svg>
+            </button>
+          )}
+        </div>
       </div>
       <pre className="bg-gray-900 text-gray-100 p-3 rounded-sm text-xs overflow-x-auto max-h-32 sm:max-h-48 font-mono debug-scrollbar whitespace-pre-wrap break-all">
         {getDebugReport()}
       </pre>
-      <button
-        onClick={handleCopy}
-        className="mt-3 px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white text-sm rounded-sm transition-colors"
-      >
-        {copied ? 'Copied!' : 'Copy Debug Info'}
-      </button>
     </div>
   )
 }
@@ -470,12 +472,12 @@ function LinuxUnbind({ onNext }) {
       </div>
 
       <div className="relative w-full max-w-2xl">
-        <pre className="bg-gray-900 text-gray-100 p-4 rounded-lg text-sm overflow-x-auto font-mono">
+        <pre className="bg-gray-900 text-gray-100 p-4 pr-24 rounded-lg text-sm whitespace-pre-wrap break-all font-mono">
           {DETACH_SCRIPT}
         </pre>
         <button
           onClick={handleCopy}
-          className="absolute top-2 right-2 px-3 py-1 bg-blue-600 hover:bg-blue-500 active:bg-blue-400 text-white text-sm rounded-sm transition-colors"
+          className="absolute top-3 right-3 px-3 py-1 bg-blue-600 hover:bg-blue-500 active:bg-blue-400 text-white text-sm rounded-sm transition-colors"
         >
           {copied ? 'Copied!' : 'Copy'}
         </button>
@@ -522,8 +524,9 @@ function WebUSBConnect({ onConnect, ready, flashVamos, setFlashVamos, flashUboot
           <FlashOption checked={flashVamos} onChange={setFlashVamos}>Flash VamOS</FlashOption>
           <FlashOption checked={flashUboot} onChange={setFlashUboot}>Flash U-Boot</FlashOption>
         </div>
-        {!flashVamos && <p className="text-sm text-gray-500">U-Boot alone preserves recordings, settings, and device identity.</p>}
+        {!flashVamos && flashUboot && <p className="text-sm text-gray-500">U-Boot alone preserves recordings, settings, and device identity.</p>}
         {flashVamos && <p className="text-sm text-gray-500">Flashing VamOS replaces recordings and settings. Device identity is preserved.</p>}
+        {!flashVamos && !flashUboot && <p className="text-sm text-amber-700">Select VamOS, U-Boot, or both to continue.</p>}
       </div>
       <button
         disabled={!ready || (!flashVamos && !flashUboot)}
@@ -838,7 +841,7 @@ export default function Flash() {
   const canGoBack = step === StepCode.CONNECTING && !connected
 
   return (
-    <div id="flash" data-phase={error ? 'error' : step === StepCode.DONE ? 'done' : 'running'} className="wizard-screen relative flex flex-col gap-8 justify-center items-center h-full pt-16 pb-12 overflow-y-auto overflow-x-hidden">
+    <div id="flash" data-phase={error ? 'error' : step === StepCode.DONE ? 'done' : 'running'} className="wizard-screen relative flex flex-col gap-6 items-center h-full pt-20 pb-12 overflow-y-auto overflow-x-hidden">
       {wizardStep >= 0 && (
         <Stepper
           steps={wizardSteps}
@@ -846,7 +849,7 @@ export default function Flash() {
           onStepClick={canGoBack ? handleWizardBack : () => {}}
        />
       )}
-      <div className={`p-8 rounded-full ${bgColor}`}>
+      <div className={`p-8 rounded-full shrink-0 mt-auto ${bgColor}`}>
         <img
           src={icon}
           alt="status"
