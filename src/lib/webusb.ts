@@ -82,14 +82,19 @@ export class WebUsbTransport {
   async read(length = 0): Promise<Uint8Array> {
     if (!this.device || !this.endpointIn) throw new Error('USB device is not connected')
     if (length > 0) {
+      const maxTransfer = 65536
       const chunks: Uint8Array[] = []
       let received = 0
       while (received < length) {
-        const chunk = await this.read()
-        if (chunk.byteLength === 0) continue
-        chunks.push(chunk)
-        received += chunk.byteLength
+        // Round up to a multiple of endpoint maxPacketSize to avoid USB babble errors while coalescing large reads.
+        const want = Math.min(maxTransfer, Math.ceil((length - received) / this.packetSize) * this.packetSize)
+        const transfer = await this.device.transferIn(this.endpointIn.endpointNumber, want)
+        if (transfer.status !== 'ok' || !transfer.data) throw new Error(`USB read failed: ${transfer.status}`)
+        if (transfer.data.byteLength === 0) continue
+        chunks.push(new Uint8Array(transfer.data.buffer, transfer.data.byteOffset, transfer.data.byteLength))
+        received += transfer.data.byteLength
       }
+      if (chunks.length === 1) return chunks[0]
       const result = new Uint8Array(received)
       let offset = 0
       for (const chunk of chunks) {

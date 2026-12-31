@@ -45,3 +45,30 @@ test('read slices DataView byteOffset and byteLength instead of returning full b
   await transport.connect()
   expect(Array.from(await transport.read())).toEqual([0x01, 0x02, 0x03])
 })
+
+test('read(length) coalesces bulk transfers up to 64 KiB and rounds small reads up to packetSize', async () => {
+  const transferIn = vi
+    .fn()
+    .mockResolvedValueOnce({ status: 'ok', data: new DataView(new Uint8Array(65536).fill(1).buffer) })
+    .mockResolvedValueOnce({ status: 'ok', data: new DataView(new Uint8Array(4096).fill(2).buffer) })
+    .mockResolvedValueOnce({ status: 'ok', data: new DataView(new Uint8Array(48).fill(3).buffer) })
+  const device = {
+    opened: true,
+    configuration: { interfaces: [{ claimed: true, alternate: { endpoints: [
+      { direction: 'in', type: 'bulk', endpointNumber: 1, packetSize: 512 },
+      { direction: 'out', type: 'bulk', endpointNumber: 2, packetSize: 512 },
+    ] } }] },
+    transferIn,
+    close: vi.fn(),
+  }
+  vi.stubGlobal('navigator', { usb: { requestDevice: vi.fn().mockResolvedValue(device) } })
+  const transport = new WebUsbTransport()
+  await transport.connect()
+  const large = await transport.read(65536 + 4096)
+  expect(large.byteLength).toBe(65536 + 4096)
+  expect(transferIn).toHaveBeenNthCalledWith(1, 1, 65536)
+  expect(transferIn).toHaveBeenNthCalledWith(2, 1, 4096)
+  const small = await transport.read(48)
+  expect(small.byteLength).toBe(48)
+  expect(transferIn).toHaveBeenNthCalledWith(3, 1, 512)
+})

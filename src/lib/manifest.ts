@@ -5,6 +5,8 @@ import { UPDATE_PUBLIC_KEY_BASE64 } from './update-key'
 const productionKey = Uint8Array.from(atob(UPDATE_PUBLIC_KEY_BASE64), character => character.charCodeAt(0))
 
 const HEX_256 = /^[0-9a-f]{64}$/
+const textDecoder = new TextDecoder()
+const HEX_BYTE = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'))
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(`Invalid flash manifest: ${message}`)
@@ -50,7 +52,7 @@ function parseStorageProfile(value: unknown): StorageProfile {
 }
 
 export function parseManifest(bytes: Uint8Array): FlashManifest {
-  const value: unknown = JSON.parse(new TextDecoder().decode(bytes))
+  const value: unknown = JSON.parse(textDecoder.decode(bytes))
   assert(isRecord(value), 'root must be an object')
   assert(value.manifest_version === 3, 'unsupported manifest version')
   assert(value.product === 'asius-v0', 'unsupported product')
@@ -132,7 +134,9 @@ export async function sha256(data: Uint8Array): Promise<string> {
     ? data.buffer
     : data.slice().buffer
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', input))
-  return Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('')
+  let hex = ''
+  for (let i = 0; i < digest.length; i++) hex += HEX_BYTE[digest[i]]
+  return hex
 }
 
 export async function downloadVerified(url: string, size: number, digest: string, onDownload?: DownloadTiming, signal?: AbortSignal): Promise<Uint8Array> {

@@ -50,11 +50,15 @@ function timeout<T>(promise: Promise<T>, milliseconds: number): Promise<T> {
   })
 }
 
+const textEncoder = new TextEncoder()
+const textDecoder = new TextDecoder()
+const EMPTY_ZLP = new Uint8Array(0)
+
 function xml(name: string, attributes: Record<string, string | number> = {}): Uint8Array {
   const values = Object.entries(attributes)
     .map(([key, value]) => `${key}="${value}"`)
     .join(' ')
-  return new TextEncoder().encode(`<?xml version="1.0" ?><data><${name}${values ? ` ${values}` : ''} /></data>`)
+  return textEncoder.encode(`<?xml version="1.0" ?><data><${name}${values ? ` ${values}` : ''} /></data>`)
 }
 
 function decodeXml(value: string): string {
@@ -62,7 +66,7 @@ function decodeXml(value: string): string {
 }
 
 export function responseAttributes(bytes: Uint8Array): Record<string, string> {
-  const source = new TextDecoder().decode(bytes)
+  const source = textDecoder.decode(bytes)
   const matches = [...source.matchAll(/<response\s+([^>]*?)\/?\s*>/g)]
   const attributes: Record<string, string> = {}
   for (const match of matches) {
@@ -74,7 +78,7 @@ export function responseAttributes(bytes: Uint8Array): Record<string, string> {
 }
 
 export function logMessages(bytes: Uint8Array): string[] {
-  const source = new TextDecoder().decode(bytes)
+  const source = textDecoder.decode(bytes)
   return [...source.matchAll(/<log\s+[^>]*value="([^"]*)"[^>]*\/?\s*>/g)].map((match) => decodeXml(match[1]))
 }
 
@@ -116,7 +120,7 @@ export class SaharaClient {
       if (error instanceof UsbTimeoutError) return 'silent'
       throw error
     }
-    if (new TextDecoder().decode(initial).includes('<?xml')) return 'firehose'
+    if (textDecoder.decode(initial).includes('<?xml')) return 'firehose'
     const initialCommand = command(initial)
     if (initialCommand === SAHARA.HELLO_REQUEST) return 'sahara'
     if (saharaPacketError(initial)) return this.recoverStateMachine(initialCommand)
@@ -340,7 +344,7 @@ export class FirehoseClient {
       while (written < bytes.byteLength) {
         const chunk = bytes.subarray(written, written + this.maxPayload)
         await this.usb.write(chunk)
-        await this.usb.write(new Uint8Array())
+        await this.usb.write(EMPTY_ZLP)
         written += chunk.byteLength
         onProgress(written)
       }
