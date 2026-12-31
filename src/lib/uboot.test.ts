@@ -142,12 +142,12 @@ test('rejects an unknown XBL with a changed device range', async () => {
 
 test('rejects malformed DEVCFG edits', async () => {
   const cases: [string, (devcfg: BootManifest['variants'][0]['devcfg']) => void][] = [
-    ['overlapping', (devcfg) => (devcfg.edits[1].offset = 9)],
-    ['invalid DEVCFG edit', (devcfg) => (devcfg.edits[0].after = 'ZZ00')],
-    ['range', (devcfg) => (devcfg.edits[1].offset = 4096)],
-    ['invalid DEVCFG edit', (devcfg) => (devcfg.edits[0].after = '00')],
-    ['invalid DEVCFG change', (devcfg) => (devcfg.offset += 4096)],
-    ['invalid DEVCFG edits', (devcfg) => (devcfg.edits = [])],
+    ['overlapping', (devcfg) => { devcfg.edits[1].offset = 9 }],
+    ['invalid DEVCFG edit', (devcfg) => { devcfg.edits[0].after = 'ZZ00' }],
+    ['range', (devcfg) => { devcfg.edits[1].offset = 4096 }],
+    ['invalid DEVCFG edit', (devcfg) => { devcfg.edits[0].after = '00' }],
+    ['invalid DEVCFG change', (devcfg) => { devcfg.offset += 4096 }],
+    ['invalid DEVCFG edits', (devcfg) => { devcfg.edits = [] }],
   ]
   for (const [message, damage] of cases) {
     const { manifest } = await fixture()

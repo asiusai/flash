@@ -100,7 +100,7 @@ export class WebUsbTransport {
     }
     const transfer = await this.device.transferIn(this.endpointIn.endpointNumber, this.packetSize)
     if (transfer.status !== 'ok' || !transfer.data) throw new Error(`USB read failed: ${transfer.status}`)
-    return new Uint8Array(transfer.data.buffer)
+    return new Uint8Array(transfer.data.buffer, transfer.data.byteOffset, transfer.data.byteLength)
   }
 
   async write(data: Uint8Array): Promise<void> {

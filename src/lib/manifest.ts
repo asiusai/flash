@@ -100,10 +100,10 @@ export async function verifySignature(payload: Uint8Array, signature: Uint8Array
 
 export type DownloadTiming = (bytes: number, seconds: number) => void
 
-async function fetchBytes(url: string, cache: RequestCache = 'no-store', onDownload?: DownloadTiming): Promise<Uint8Array> {
+async function fetchBytes(url: string, cache: RequestCache = 'no-store', onDownload?: DownloadTiming, signal?: AbortSignal): Promise<Uint8Array> {
   const started = performance.now()
   const requestUrl = import.meta.env.DEV && url.startsWith('https://dist.asius.ai/') ? url.replace('https://dist.asius.ai', '/__updates') : url
-  const response = await fetch(requestUrl, { cache, mode: 'cors' })
+  const response = await fetch(requestUrl, { cache, mode: 'cors', signal })
   if (!response.ok) throw new Error(`Download failed (${response.status})`)
   const bytes = new Uint8Array(await response.arrayBuffer())
   onDownload?.(bytes.length, (performance.now() - started) / 1000)
@@ -128,12 +128,15 @@ export function compatibleStorage(info: StorageInfo, imageSize: number, sectorSi
 }
 
 export async function sha256(data: Uint8Array): Promise<string> {
-  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new Uint8Array(data).buffer))
+  const input = data.byteOffset === 0 && data.byteLength === data.buffer.byteLength && data.buffer instanceof ArrayBuffer
+    ? data.buffer
+    : data.slice().buffer
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', input))
   return Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('')
 }
 
-export async function downloadVerified(url: string, size: number, digest: string, onDownload?: DownloadTiming): Promise<Uint8Array> {
-  const bytes = await fetchBytes(url, 'force-cache', onDownload)
+export async function downloadVerified(url: string, size: number, digest: string, onDownload?: DownloadTiming, signal?: AbortSignal): Promise<Uint8Array> {
+  const bytes = await fetchBytes(url, 'force-cache', onDownload, signal)
   if (bytes.byteLength !== size) throw new Error(`Downloaded object has the wrong size (${bytes.byteLength}, expected ${size})`)
   if ((await sha256(bytes)) !== digest) throw new Error('Downloaded object failed SHA-256 verification')
   return bytes

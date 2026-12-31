@@ -7,15 +7,18 @@ import '@fontsource-variable/jetbrains-mono'
 import './index.css'
 import App from './app'
 
-// Explicitly load fonts before rendering to prevent FOUT
+// Load fonts with a short fallback so a rejected or slow font load never blocks rendering.
 async function loadFonts() {
-  await Promise.all([
-    document.fonts.load('16px "Inter Variable"'),
-    document.fonts.load('16px "JetBrains Mono Variable"'),
+  await Promise.race([
+    Promise.allSettled([
+      document.fonts.load('16px "Inter Variable"'),
+      document.fonts.load('16px "JetBrains Mono Variable"'),
+    ]),
+    new Promise((resolve) => setTimeout(resolve, 1500)),
   ])
 }
 
-loadFonts().then(() => {
+loadFonts().catch(() => {}).finally(() => {
   ReactDOM.createRoot(document.getElementById('root')).render(
     <React.StrictMode>
       <App />

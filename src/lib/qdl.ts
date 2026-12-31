@@ -228,6 +228,7 @@ export class FirehoseClient {
     let receivedBytes = 0
     let receivedPackets = 0
     let source = ''
+    const decoder = new TextDecoder()
 
     // WebUSB transferIn cannot be cancelled. Keep exactly one read outstanding:
     // racing one-second timers would leave abandoned reads behind, and the
@@ -240,7 +241,7 @@ export class FirehoseClient {
         chunks.push(chunk)
         receivedBytes += chunk.byteLength
         receivedPackets += 1
-        source += new TextDecoder().decode(chunk)
+        source += decoder.decode(chunk, { stream: true })
 
         const unexpectedSahara = saharaPacketError(chunk)
         if (unexpectedSahara) throw unexpectedSahara

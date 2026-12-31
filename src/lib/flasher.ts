@@ -18,10 +18,13 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-async function downloadChunk(chunk: FlashOperation, onDownload: DownloadTiming): Promise<Uint8Array> {
+async function downloadChunk(chunk: FlashOperation, onDownload: DownloadTiming, signal?: AbortSignal): Promise<Uint8Array> {
   if (chunk.operation !== 'program') throw new Error('Expected a program operation')
-  const compressed = await downloadVerified(chunk.url, chunk.compressed_size, chunk.compressed_sha256, onDownload)
-  const stream = new XzReadableStream(new Blob([new Uint8Array(compressed).buffer]).stream())
+  const compressed = await downloadVerified(chunk.url, chunk.compressed_size, chunk.compressed_sha256, onDownload, signal)
+  const blobPart = compressed.byteOffset === 0 && compressed.byteLength === compressed.buffer.byteLength && compressed.buffer instanceof ArrayBuffer
+    ? compressed.buffer
+    : compressed.slice().buffer
+  const stream = new XzReadableStream(new Blob([blobPart]).stream())
   const raw = new Uint8Array(await new Response(stream).arrayBuffer())
   if (raw.byteLength !== chunk.size) throw new Error('Decompressed chunk has the wrong size')
   if ((await sha256(raw)) !== chunk.sha256) throw new Error('Decompressed chunk failed SHA-256 verification')
@@ -29,8 +32,8 @@ async function downloadChunk(chunk: FlashOperation, onDownload: DownloadTiming):
 }
 
 // Hold at most one future block. Capture rejection immediately while USB is busy.
-function prefetch(chunk: FlashOperation, onDownload: DownloadTiming) {
-  return downloadChunk(chunk, onDownload).then(
+function prefetch(chunk: FlashOperation, onDownload: DownloadTiming, signal?: AbortSignal) {
+  return downloadChunk(chunk, onDownload, signal).then(
     (data) => ({ data, error: undefined }),
     (error) => ({ data: undefined, error }),
   )
@@ -91,6 +94,7 @@ export class BrowserFlasher {
       })
     }
     const timings: { step: string; seconds: number; bytes?: number }[] = []
+    const downloadAbort = new AbortController()
     try {
       if (!manifest || !this.programmer || !this.target) throw new Error('The signed release is not ready')
       update({ phase: 'connect', detail: 'Select your device', progress: 0 })
@@ -135,7 +139,7 @@ export class BrowserFlasher {
       const updateProgress = (written: number) => update({ phase: 'flash', detail: 'Installing software...', progress: written / bytesTotal })
       const programIndexes = operations.flatMap((op, index) => (op.operation === 'program' ? [index] : []))
       let programIndex = 0
-      let pending = programIndexes.length ? prefetch(operations[programIndexes[0]], onDownload) : undefined
+      let pending = programIndexes.length ? prefetch(operations[programIndexes[0]], onDownload, downloadAbort.signal) : undefined
       let writtenTotal = 0
       for (const operation of operations) {
         const stepStart = performance.now()
@@ -149,7 +153,7 @@ export class BrowserFlasher {
         const result = await pending
         if (!result?.data) throw result?.error || new Error('Missing image block')
         const nextIndex = programIndexes[++programIndex]
-        pending = nextIndex === undefined ? undefined : prefetch(operations[nextIndex], onDownload)
+        pending = nextIndex === undefined ? undefined : prefetch(operations[nextIndex], onDownload, downloadAbort.signal)
         const writeStart = performance.now()
         timings.push({ step: 'download_wait', seconds: (writeStart - stepStart) / 1000, bytes: operation.compressed_size })
         await device.program(operation.offset, result.data, (bytes) => updateProgress(writtenTotal + bytes))
@@ -168,6 +172,7 @@ export class BrowserFlasher {
       console.error(error)
       update({ phase: 'error', detail: 'Flashing stopped', progress: 0, error: errorMessage(error) })
     } finally {
+      downloadAbort.abort()
       clearInterval(ticker)
       await device?.close()
       this.running = false

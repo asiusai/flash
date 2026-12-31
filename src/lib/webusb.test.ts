@@ -28,3 +28,20 @@ test.each([
   await transport.close()
   expect(transport.connectionLabel).toBe('USB speed unknown')
 })
+
+test('read slices DataView byteOffset and byteLength instead of returning full backing buffer', async () => {
+  const backing = new Uint8Array([0xaa, 0xbb, 0x01, 0x02, 0x03, 0xcc, 0xdd])
+  const device = {
+    opened: true,
+    configuration: { interfaces: [{ claimed: true, alternate: { endpoints: [
+      { direction: 'in', type: 'bulk', endpointNumber: 1, packetSize: 512 },
+      { direction: 'out', type: 'bulk', endpointNumber: 2, packetSize: 512 },
+    ] } }] },
+    transferIn: vi.fn().mockResolvedValue({ status: 'ok', data: new DataView(backing.buffer, 2, 3) }),
+    close: vi.fn(),
+  }
+  vi.stubGlobal('navigator', { usb: { requestDevice: vi.fn().mockResolvedValue(device) } })
+  const transport = new WebUsbTransport()
+  await transport.connect()
+  expect(Array.from(await transport.read())).toEqual([0x01, 0x02, 0x03])
+})

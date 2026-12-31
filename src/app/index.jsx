@@ -30,7 +30,7 @@ export default function App() {
         <a href="https://asius.ai" target="_blank" rel="noopener noreferrer" title="asius.ai" className="text-gray-400 hover:text-[#51ff00] transition-colors">
           <AsiusIcon className="w-8 h-8 lg:w-12 lg:h-12" />
         </a>
-        <a href="https://discord.asius.ai" target="_blank" rel="noopener noreferrer" title="Discord" className="text-gray-400 hover:text-[#51ff00] transition-colors">
+        <a href="https://discord.gg/mhqwHe47VJ" target="_blank" rel="noopener noreferrer" title="Discord" className="text-gray-400 hover:text-[#51ff00] transition-colors">
           <DiscordIcon className="w-8 h-8 lg:w-12 lg:h-12" />
         </a>
         <a href="https://github.com/asiusai/flash" target="_blank" rel="noopener noreferrer" title="GitHub" className="text-gray-400 hover:text-[#51ff00] transition-colors">
@@ -38,7 +38,7 @@ export default function App() {
         </a>
       </div>
       <div className="absolute bottom-4 left-4 text-sm text-gray-500">
-        <a href={`https://github.com/asiusai/flash/tree/${version}`} target="_blank" className="hover:underline">
+        <a href={`https://github.com/asiusai/flash/tree/${version}`} target="_blank" rel="noopener noreferrer" className="hover:underline">
           {version}
         </a>
       </div>

@@ -13,9 +13,9 @@ const { device, download, boot, manifestUrls } = vi.hoisted(() => ({
 }))
 vi.mock('./qdl', async importOriginal => ({
   ...await importOriginal<typeof import('./qdl')>(),
-  QdlDevice: class { constructor() { return device } },
+  QdlDevice: vi.fn(function QdlDeviceMock() { return device }),
 }))
-vi.mock('xz-decompress', () => ({ XzReadableStream: class { constructor(stream: ReadableStream) { return stream } } }))
+vi.mock('xz-decompress', () => ({ XzReadableStream: vi.fn(function XzMock(stream: ReadableStream) { return stream }) }))
 vi.mock('./persist', () => ({ initializePersist: vi.fn().mockResolvedValue(false) }))
 vi.mock('./uboot', () => ({
   loadBootManifest: vi.fn(), readNorBackup: vi.fn(), saveNorBackup: vi.fn(),
@@ -97,13 +97,20 @@ test('keeps block operations under one status and freezes the full timer after r
   expect(vi.getTimerCount()).toBe(0)
 })
 
-test('stops the timer and does not reset or retry after a write fails', async () => {
+test('stops the timer, aborts background prefetch, and does not reset or retry after a write fails', async () => {
   const { statuses, flasher } = await prepare()
+  let prefetchSignal: AbortSignal | undefined
+  download.mockImplementation(async (_url, _size, _hash, timing, signal) => {
+    prefetchSignal = signal
+    timing?.(4096, 0.25)
+    return new Uint8Array(4096)
+  })
   device.program.mockImplementation(async () => { await pause(700); throw new Error('Write failed') })
   const running = flasher.run('base')
   await vi.advanceTimersByTimeAsync(8000)
   await running
   expect(statuses.at(-1)).toMatchObject({ phase: 'error', elapsedSeconds: 1.7, error: 'Write failed' })
+  expect(prefetchSignal?.aborted).toBe(true)
   const count = statuses.length
   await vi.advanceTimersByTimeAsync(10000)
   expect(statuses).toHaveLength(count)

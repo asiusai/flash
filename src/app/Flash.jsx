@@ -32,13 +32,25 @@ function ImagePreloader() {
   )
 }
 
+function formatLogArg(arg) {
+  if (arg instanceof Error) return arg.stack || arg.message
+  if (typeof arg === 'object' && arg !== null) {
+    try {
+      return JSON.stringify(arg)
+    } catch {
+      return String(arg)
+    }
+  }
+  return String(arg)
+}
+
 // Capture console logs for debug reports and telemetry
 const consoleLogs = []
 const MAX_LOGS = 500
 const originalConsole = { log: console.log, warn: console.warn, error: console.error, info: console.info, debug: console.debug }
 ;['log', 'warn', 'error', 'info', 'debug'].forEach(level => {
   console[level] = (...args) => {
-    consoleLogs.push({ level, time: new Date().toISOString(), message: args.map(a => typeof a === 'object' ? JSON.stringify(a) : String(a)).join(' ') })
+    consoleLogs.push({ level, time: new Date().toISOString(), message: args.map(formatLogArg).join(' ') })
     if (consoleLogs.length > MAX_LOGS) consoleLogs.shift()
     originalConsole[level]?.(...args)
   }
@@ -104,10 +116,14 @@ ${consoleLogs.slice(-30).map(l => `[${l.time}] [${l.level}] ${l.message}`).join(
 `
   }
 
-  const handleCopy = () => {
-    navigator.clipboard.writeText(getDebugReport())
-    setCopied(true)
-    setTimeout(() => setCopied(false), 2000)
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(getDebugReport())
+      setCopied(true)
+      setTimeout(() => setCopied(false), 2000)
+    } catch {
+      // Clipboard write can be denied in restricted browser contexts.
+    }
   }
 
   return (
@@ -115,7 +131,7 @@ ${consoleLogs.slice(-30).map(l => `[${l.time}] [${l.level}] ${l.message}`).join(
       <div className="flex justify-between items-center mb-3 gap-2">
         <p className="text-gray-600 text-sm">
           Copy this debug info and paste it in{' '}
-          <a href="https://discord.asius.ai" target="_blank" rel="noopener noreferrer" className="text-blue-500 hover:underline">Discord</a>
+          <a href="https://discord.gg/mhqwHe47VJ" target="_blank" rel="noopener noreferrer" className="text-blue-500 hover:underline">Discord</a>
           {' '}or{' '}
           <a href="https://github.com/asiusai/flash/issues/new" target="_blank" rel="noopener noreferrer" className="text-blue-500 hover:underline">GitHub Issues</a>.
         </p>
@@ -293,7 +309,8 @@ function DeviceState({ serial }) {
 function beforeUnloadListener(event) {
   // NOTE: not all browsers will show this message
   event.preventDefault()
-  return (event.returnValue = "Flash in progress. Are you sure you want to leave?")
+  event.returnValue = "Flash in progress. Are you sure you want to leave?"
+  return event.returnValue
 }
 
 
@@ -360,7 +377,7 @@ function LandingPage({ onStart }) {
 // Windows Zadig driver setup component
 const PRODUCT_ID = '9008'
 
-function WindowsZadig({ deviceType, onNext }) {
+function WindowsZadig({ onNext }) {
   const vendorId = '05C6'
   return (
     <div className="wizard-screen flex flex-col items-center justify-center h-full gap-6 p-8 overflow-y-auto">
@@ -416,7 +433,7 @@ function WindowsZadig({ deviceType, onNext }) {
 }
 
 // Connect instructions component - shows how to physically connect the device
-function ConnectInstructions({ deviceType, onNext }) {
+function ConnectInstructions({ onNext }) {
 
   return (
     <div className="wizard-screen flex flex-col items-center justify-center h-full gap-6 p-8">
@@ -455,10 +472,14 @@ const DETACH_SCRIPT = 'for d in /sys/bus/usb/drivers/qcserial/*-*; do [ -e "$d" 
 function LinuxUnbind({ onNext }) {
   const [copied, setCopied] = useState(false)
 
-  const handleCopy = () => {
-    navigator.clipboard.writeText(DETACH_SCRIPT)
-    setCopied(true)
-    setTimeout(() => setCopied(false), 2000)
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(DETACH_SCRIPT)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 2000)
+    } catch {
+      // Clipboard write can be denied in restricted browser contexts.
+    }
   }
 
   return (
@@ -677,6 +698,14 @@ export default function Flash() {
     }
   }, [connected, wizardScreen])
 
+  // Warn the user if they try to leave the page while flashing (but not on error).
+  const isFlashing = step >= StepCode.REPAIR_PARTITION_TABLES && step <= StepCode.FINALIZING && error === ErrorCode.NONE
+  useEffect(() => {
+    if (!isFlashing) return
+    window.addEventListener('beforeunload', beforeUnloadListener, { capture: true })
+    return () => window.removeEventListener('beforeunload', beforeUnloadListener, { capture: true })
+  }, [isFlashing])
+
   // Handle user clicking start on landing page
   const handleStart = () => {
     setStep(StepCode.DEVICE_PICKER)
@@ -765,7 +794,7 @@ export default function Flash() {
     return (
       <div className="relative h-full">
         <Stepper steps={wizardSteps} currentStep={wizardStep} onStepClick={handleWizardBack} />
-        <WindowsZadig deviceType={selectedDevice} onNext={handleZadigDone} />
+        <WindowsZadig onNext={handleZadigDone} />
       </div>
     )
   }
@@ -775,7 +804,7 @@ export default function Flash() {
     return (
       <div className="relative h-full">
         <Stepper steps={wizardSteps} currentStep={wizardStep} onStepClick={handleWizardBack} />
-        <ConnectInstructions deviceType={selectedDevice} onNext={handleConnectNext} />
+        <ConnectInstructions onNext={handleConnectNext} />
       </div>
     )
   }
@@ -814,7 +843,7 @@ export default function Flash() {
   // Build Discord help link based on device type
   const discordChannel = 'Asius support'
   const discordLink = showDiscordHelp && (
-    <> If the problem persists, join <a href="https://discord.asius.ai" target="_blank" rel="noopener noreferrer" className="text-blue-500 hover:underline font-semibold">#{discordChannel}</a> on Discord for help.</>
+    <> If the problem persists, join <a href="https://discord.gg/mhqwHe47VJ" target="_blank" rel="noopener noreferrer" className="text-blue-500 hover:underline font-semibold">#{discordChannel}</a> on Discord for help.</>
   )
 
 
@@ -828,13 +857,6 @@ export default function Flash() {
     title = message
   } else {
     title = status
-  }
-
-  // warn the user if they try to leave the page while flashing (but not if there's an error)
-  if (step >= StepCode.REPAIR_PARTITION_TABLES && step <= StepCode.FINALIZING && error === ErrorCode.NONE) {
-    window.addEventListener("beforeunload", beforeUnloadListener, { capture: true })
-  } else {
-    window.removeEventListener("beforeunload", beforeUnloadListener, { capture: true })
   }
 
   // Don't allow going back once flashing has started
