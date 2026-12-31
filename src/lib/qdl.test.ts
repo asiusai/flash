@@ -177,6 +177,27 @@ describe('Firehose XML responses', () => {
     expect(transport.read).toHaveBeenCalledOnce()
   })
 
+  test('does not start another USB read after a read times out', async () => {
+    vi.useFakeTimers()
+    const transport = {
+      read: vi.fn(() => new Promise<Uint8Array>(() => {})),
+      write: vi.fn(async () => {}),
+    }
+
+    try {
+      const client = new FirehoseClient(transport, STORAGE_TARGETS[0])
+      const firstProbe = client.probe()
+      const firstProbeRejection = expect(firstProbe).rejects.toThrow('Firehose response timed out')
+      await vi.advanceTimersByTimeAsync(6000)
+      await firstProbeRejection
+
+      await expect(client.probe()).rejects.toThrow('reconnect before reading again')
+      expect(transport.read).toHaveBeenCalledOnce()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   test('recognizes a Sahara packet instead of waiting for a Firehose XML timeout', async () => {
     const transport = new TranscriptTransport([saharaPacket(0x04, 0x10, 0x0d, 1)])
 

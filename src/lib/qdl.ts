@@ -50,6 +50,45 @@ function timeout<T>(promise: Promise<T>, milliseconds: number): Promise<T> {
   })
 }
 
+type UsbReadState = {
+  inFlight?: Promise<Uint8Array>
+  tainted: boolean
+}
+
+const usbReadStates = new WeakMap<UsbTransport, UsbReadState>()
+
+async function readWithTimeout(usb: UsbTransport, length: number | undefined, milliseconds: number): Promise<Uint8Array> {
+  let state = usbReadStates.get(usb)
+  if (!state) {
+    state = { tainted: false }
+    usbReadStates.set(usb, state)
+  }
+  if (state.tainted) throw new Error('USB read timed out; reconnect before reading again')
+  if (state.inFlight) throw new Error('USB read is already in progress')
+
+  const pending = Promise.resolve().then(() => usb.read(length))
+  state.inFlight = pending
+  void pending.then(
+    () => {
+      if (state.inFlight === pending) state.inFlight = undefined
+    },
+    () => {
+      if (state.inFlight === pending) state.inFlight = undefined
+    },
+  )
+
+  try {
+    return await timeout(pending, milliseconds)
+  } catch (error) {
+    if (error instanceof UsbTimeoutError) state.tainted = true
+    throw error
+  }
+}
+
+function resetUsbReadState(usb: UsbTransport): void {
+  usbReadStates.set(usb, { tainted: false })
+}
+
 const textEncoder = new TextEncoder()
 const textDecoder = new TextDecoder()
 const EMPTY_ZLP = new Uint8Array(0)
@@ -115,7 +154,7 @@ export class SaharaClient {
   async detectMode(): Promise<'sahara' | 'firehose' | 'silent'> {
     let initial: Uint8Array
     try {
-      initial = await timeout(this.usb.read(48), 2000)
+      initial = await readWithTimeout(this.usb, 48, 2000)
     } catch (error) {
       if (error instanceof UsbTimeoutError) return 'silent'
       throw error
@@ -131,7 +170,7 @@ export class SaharaClient {
     await this.usb.write(packet([SAHARA.RESET_STATE_MACHINE, 0x08]))
     let hello: Uint8Array
     try {
-      hello = await timeout(this.usb.read(48), 3000)
+      hello = await readWithTimeout(this.usb, 48, 3000)
     } catch (error) {
       if (error instanceof UsbTimeoutError) {
         throw new Error(`Sahara command 0x${unexpectedCommand.toString(16)} left the device in a failed transfer state; re-enter EDL and try again`)
@@ -150,19 +189,19 @@ export class SaharaClient {
 
   private async enterCommandMode(): Promise<void> {
     await this.hello(3)
-    const reply = await timeout(this.usb.read(), 2000)
+    const reply = await readWithTimeout(this.usb, undefined, 2000)
     if (command(reply) !== SAHARA.COMMAND_READY) throw new Error('Sahara command mode was rejected')
   }
 
   private async readSerial(): Promise<void> {
     await this.usb.write(packet([SAHARA.EXECUTE_REQUEST, 0x0c, 1]))
-    const reply = await timeout(this.usb.read(), 2000)
+    const reply = await readWithTimeout(this.usb, undefined, 2000)
     if (command(reply) !== SAHARA.EXECUTE_RESPONSE || reply.byteLength < 16) {
       throw new Error('Sahara did not return the chip serial length')
     }
     const length = new DataView(reply.buffer, reply.byteOffset, reply.byteLength).getUint32(12, true)
     await this.usb.write(packet([SAHARA.EXECUTE_DATA, 0x0c, 1]))
-    const serial = await timeout(this.usb.read(length), 2000)
+    const serial = await readWithTimeout(this.usb, length, 2000)
     const value = new DataView(serial.buffer, serial.byteOffset, serial.byteLength).getUint32(0, true)
     this.serial = `0x${value.toString(16).padStart(8, '0')}`
   }
@@ -175,12 +214,12 @@ export class SaharaClient {
     console.debug(`Sahara: ${this.serial}, entering image-transfer mode`)
     await this.usb.write(packet([SAHARA.SWITCH_MODE, 0x0c, 3]))
 
-    const hello = await timeout(this.usb.read(48), 2000)
+    const hello = await readWithTimeout(this.usb, 48, 2000)
     if (command(hello) !== SAHARA.HELLO_REQUEST) throw new Error('Sahara did not return to image-transfer mode')
     await this.hello(0)
 
     while (true) {
-      const reply = await timeout(this.usb.read(), 5000)
+      const reply = await readWithTimeout(this.usb, undefined, 5000)
       const replyCommand = command(reply)
       const view = new DataView(reply.buffer, reply.byteOffset, reply.byteLength)
       if (replyCommand === SAHARA.READ_DATA_64) {
@@ -202,7 +241,7 @@ export class SaharaClient {
       if (replyCommand === SAHARA.END_TRANSFER) {
         if (reply.byteLength < 16 || view.getUint32(12, true) !== 0) throw new Error('Sahara rejected the Firehose programmer')
         await this.usb.write(packet([SAHARA.DONE_REQUEST, 0x08]))
-        const done = await timeout(this.usb.read(), 3000)
+        const done = await readWithTimeout(this.usb, undefined, 3000)
         if (command(done) !== SAHARA.DONE_RESPONSE) throw new Error('Sahara did not start the Firehose programmer')
         console.debug('Sahara: programmer uploaded')
         return
@@ -244,7 +283,7 @@ export class FirehoseClient {
     // first abandoned read would consume a delayed response such as a storage erase.
     while (true) {
       try {
-        const chunk = await timeout(this.usb.read(), inactivityTimeoutMs)
+        const chunk = await readWithTimeout(this.usb, undefined, inactivityTimeoutMs)
         if (chunk.byteLength === 0) continue
 
         const unexpectedSahara = saharaPacketError(chunk)
@@ -373,7 +412,7 @@ export class FirehoseClient {
     )
     const response = responseAttributes(begin)
     if (response.value !== 'ACK' || response.rawmode !== 'true') throw new Error('Firehose refused the metadata read')
-    const bytes = await timeout(this.usb.read(count * this.sectorSize), 10000)
+    const bytes = await readWithTimeout(this.usb, count * this.sectorSize, 10000)
     if (bytes.byteLength !== count * this.sectorSize) throw new Error('Firehose returned an invalid metadata length')
     const end = await this.waitForResponse()
     if (responseAttributes(end).value !== 'ACK') throw new Error('Firehose failed the metadata read')
@@ -450,6 +489,7 @@ export class QdlDevice {
 
   async connect(onConnected?: () => void): Promise<void> {
     await this.usb.connect()
+    resetUsbReadState(this.usb)
     onConnected?.()
     const sahara = new SaharaClient(this.usb, this.programmer)
     const mode = await sahara.detectMode()
@@ -462,6 +502,7 @@ export class QdlDevice {
       // speak until prompted, and the timed-out WebUSB read cannot be
       // cancelled, so close/reopen before the active probe.
       await this.usb.reconnect()
+      resetUsbReadState(this.usb)
       try {
         await new FirehoseClient(this.usb, this.target).probe()
       } catch (error) {
