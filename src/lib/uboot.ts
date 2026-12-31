@@ -173,8 +173,18 @@ function sectorWrites(offset: number, current: Uint8Array, target: Uint8Array): 
 
 export type PreparedBoot = { writes: Write[]; bytes: number; norSha256: string }
 
-export async function prepareUboot(nor: Uint8Array, manifest: BootManifest, download = downloadVerified): Promise<PreparedBoot> {
+export async function prepareUboot(nor: Uint8Array, manifest: BootManifest, download = downloadVerified, norDigest?: string): Promise<PreparedBoot> {
   const parts = norPartitions(nor)
+  const hashCache = new Map<string, string>()
+  const rangeHash = async (offset: number, size: number) => {
+    const key = `${offset}:${size}`
+    let digest = hashCache.get(key)
+    if (!digest) {
+      digest = await sha256(nor.subarray(offset, offset + size))
+      hashCache.set(key, digest)
+    }
+    return digest
+  }
   for (const variant of manifest.variants) {
     const xbl = parts.get('XBL')
     if (!xbl || xbl.offset !== variant.xbl.offset || xbl.size !== variant.xbl.size) continue
@@ -196,7 +206,7 @@ export async function prepareUboot(nor: Uint8Array, manifest: BootManifest, down
           matches = false
           break
         }
-      } else if (input.name !== 'XBL' && (await sha256(data)) !== input.sha256) {
+      } else if (input.name !== 'XBL' && (await rangeHash(input.offset, input.size)) !== input.sha256) {
         matches = false
         break
       }
@@ -205,7 +215,7 @@ export async function prepareUboot(nor: Uint8Array, manifest: BootManifest, down
     if (!matches) continue
     const writes: Write[] = []
     const existing = nor.subarray(xbl.offset, xbl.offset + variant.template.size)
-    if ((await sha256(existing)) !== variant.result_sha256) {
+    if ((await rangeHash(xbl.offset, variant.template.size)) !== variant.result_sha256) {
       const template = await download(variant.template.url, variant.template.size, variant.template.sha256)
       const payload = new Uint8Array(template)
       for (const copy of variant.copies) {
@@ -214,7 +224,8 @@ export async function prepareUboot(nor: Uint8Array, manifest: BootManifest, down
           'template contains device firmware',
         )
       }
-      if ((await sha256(sources.get('XBL')!)) === variant.reads.find((r) => r.name === 'XBL')!.sha256) {
+      const xblRead = variant.reads.find((r) => r.name === 'XBL')!
+      if ((await rangeHash(xblRead.offset, xblRead.size)) === xblRead.sha256) {
         for (const decoded of variant.decode) {
           const source = sources.get(decoded.source)!
           const data = await decompress(source.subarray(decoded.offset, decoded.offset + decoded.size), decoded.output_size)
@@ -239,7 +250,7 @@ export async function prepareUboot(nor: Uint8Array, manifest: BootManifest, down
       writes.push({ offset: xbl.offset, payload: complete })
     }
     writes.push(...sectorWrites(variant.devcfg.offset, sources.get('DEVCFG')!, devcfg!))
-    if (!writes.length) return { writes, bytes: 0, norSha256: await sha256(nor) }
+    if (!writes.length) return { writes, bytes: 0, norSha256: norDigest ?? (await sha256(nor)) }
     const expectedNor = nor.slice()
     for (const write of writes) expectedNor.set(write.payload, write.offset)
     return { writes, bytes: writes.reduce((total, write) => total + write.payload.length, 0), norSha256: await sha256(expectedNor) }
@@ -247,8 +258,8 @@ export async function prepareUboot(nor: Uint8Array, manifest: BootManifest, down
   throw new Error('This boot firmware revision is not supported. Nothing was written.')
 }
 
-export async function saveNorBackup(serial: string, nor: Uint8Array): Promise<void> {
-  const digest = await sha256(nor)
+export async function saveNorBackup(serial: string, nor: Uint8Array, precomputedDigest?: string): Promise<void> {
+  const digest = precomputedDigest ?? (await sha256(nor))
   const name = `asius-${serial.replace(/[^a-zA-Z0-9-]/g, '_')}-nor-${digest.slice(0, 16)}.bin`
   const database = await new Promise<IDBDatabase>((resolve, reject) => {
     const request = indexedDB.open('asius-flash-backups', 1)
@@ -274,14 +285,17 @@ export async function saveNorBackup(serial: string, nor: Uint8Array): Promise<vo
   }
 }
 
-export async function readNorBackup(device: QdlDevice): Promise<Uint8Array> {
+export type NorBackup = { nor: Uint8Array; sha256: string }
+
+export async function readNorBackup(device: QdlDevice): Promise<NorBackup> {
   if (device.storageLabel !== NOR_TARGET.label) await device.selectStorage(NOR_TARGET)
   const info = await device.getStorageInfo()
   requireValid(info.total_blocks * info.block_size === NOR_SIZE, 'unsupported NOR size')
   const nor = new Uint8Array(NOR_SIZE)
   for (let offset = 0; offset < NOR_SIZE; offset += 1024 * 1024) nor.set(await device.read(offset, 1024 * 1024), offset)
-  await device.verify(0, NOR_SIZE, await sha256(nor))
-  return nor
+  const digest = await sha256(nor)
+  await device.verify(0, NOR_SIZE, digest)
+  return { nor, sha256: digest }
 }
 
 export async function installUboot(device: QdlDevice, prepared: PreparedBoot, onProgress: (written: number) => void): Promise<void> {

@@ -18,7 +18,7 @@ vi.mock('./qdl', async importOriginal => ({
 vi.mock('xz-decompress', () => ({ XzReadableStream: vi.fn(function XzMock(stream: ReadableStream) { return stream }) }))
 vi.mock('./persist', () => ({ initializePersist: vi.fn().mockResolvedValue(false) }))
 vi.mock('./uboot', () => ({
-  loadBootManifest: vi.fn(), readNorBackup: vi.fn(), saveNorBackup: vi.fn(),
+  loadBootManifest: vi.fn(), readNorBackup: vi.fn().mockResolvedValue({ nor: new Uint8Array(0), sha256: 'hash' }), saveNorBackup: vi.fn(),
   prepareUboot: vi.fn().mockResolvedValue({ writes: [], bytes: 0, norSha256: 'hash' }),
   installUboot: boot,
 }))

@@ -11,9 +11,10 @@ const platform = (() => {
   }
   const userAgent = navigator.userAgent.toLowerCase()
   if (userAgent.includes('linux')) return 'Linux' // includes Android
+  if (userAgent.includes('mac')) return 'macOS'
   if (userAgent.includes('win32') || userAgent.includes('windows')) return 'Windows'
   return null
 })()
 
-export const isWindows = FORCE_WINDOWS || !platform || platform === 'Windows'
+export const isWindows = FORCE_WINDOWS || platform === 'Windows'
 export const isLinux = !FORCE_WINDOWS && platform === 'Linux'

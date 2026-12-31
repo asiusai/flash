@@ -1,9 +1,74 @@
-import { XzReadableStream } from 'xz-decompress'
 import type { FlashChoice, FlashManifest, FlashOperation, FlashStatus } from '../types'
 import { compatibleStorage, downloadVerified, loadSignedManifest, sha256 } from './manifest'
 import { NOR_TARGET, QdlDevice, type StorageTarget } from './qdl'
 import { initializePersist } from './persist'
 import type { DownloadTiming } from './manifest'
+
+class XzDecompressor {
+  private worker?: Worker
+  private nextId = 1
+  private pending = new Map<number, { resolve: (raw: Uint8Array) => void; reject: (error: Error) => void }>()
+
+  private ensureWorker(): Worker | undefined {
+    if (typeof Worker === 'undefined') return undefined
+    if (!this.worker) {
+      const worker = new Worker(new URL('./xz-worker.ts', import.meta.url), { type: 'module' })
+      worker.onmessage = (event: MessageEvent<{ id: number; raw?: ArrayBuffer; error?: string }>) => {
+        const entry = this.pending.get(event.data.id)
+        if (!entry) return
+        this.pending.delete(event.data.id)
+        if (event.data.error || !event.data.raw) entry.reject(new Error(event.data.error || 'XZ decompression failed'))
+        else entry.resolve(new Uint8Array(event.data.raw))
+      }
+      worker.onerror = (event) => {
+        const error = new Error(event.message || 'XZ worker failed')
+        for (const entry of this.pending.values()) entry.reject(error)
+        this.pending.clear()
+        this.worker = undefined
+      }
+      this.worker = worker
+    }
+    return this.worker
+  }
+
+  async decompress(compressed: ArrayBuffer, size: number, expectedSha256: string, signal?: AbortSignal): Promise<Uint8Array> {
+    signal?.throwIfAborted()
+    const worker = this.ensureWorker()
+    if (!worker) {
+      const { XzReadableStream } = await import('xz-decompress')
+      const stream = new XzReadableStream(new Blob([compressed]).stream())
+      const raw = new Uint8Array(await new Response(stream).arrayBuffer())
+      if (raw.byteLength !== size) throw new Error('Decompressed chunk has the wrong size')
+      if ((await sha256(raw)) !== expectedSha256) throw new Error('Decompressed chunk failed SHA-256 verification')
+      return raw
+    }
+    return new Promise<Uint8Array>((resolve, reject) => {
+      const id = this.nextId++
+      const onAbort = () => {
+        this.pending.delete(id)
+        reject(signal?.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError'))
+      }
+      signal?.addEventListener('abort', onAbort, { once: true })
+      this.pending.set(id, {
+        resolve: (raw) => {
+          signal?.removeEventListener('abort', onAbort)
+          resolve(raw)
+        },
+        reject: (error) => {
+          signal?.removeEventListener('abort', onAbort)
+          reject(error)
+        },
+      })
+      worker.postMessage({ id, compressed, size, sha256: expectedSha256 }, [compressed])
+    })
+  }
+
+  close() {
+    this.worker?.terminate()
+    this.worker = undefined
+    this.pending.clear()
+  }
+}
 
 export function latestManifestUrl(target: StorageTarget): string {
   return `https://dist.asius.ai/vamos/flash-${target.label.toLowerCase()}.json`
@@ -17,22 +82,23 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-async function downloadChunk(chunk: FlashOperation, onDownload: DownloadTiming, signal?: AbortSignal): Promise<Uint8Array> {
+async function downloadChunk(
+  chunk: FlashOperation,
+  decompressor: XzDecompressor,
+  onDownload: DownloadTiming,
+  signal?: AbortSignal,
+): Promise<Uint8Array> {
   if (chunk.operation !== 'program') throw new Error('Expected a program operation')
   const compressed = await downloadVerified(chunk.url, chunk.compressed_size, chunk.compressed_sha256, onDownload, signal)
   const blobPart = compressed.byteOffset === 0 && compressed.byteLength === compressed.buffer.byteLength && compressed.buffer instanceof ArrayBuffer
     ? compressed.buffer
     : compressed.slice().buffer
-  const stream = new XzReadableStream(new Blob([blobPart]).stream())
-  const raw = new Uint8Array(await new Response(stream).arrayBuffer())
-  if (raw.byteLength !== chunk.size) throw new Error('Decompressed chunk has the wrong size')
-  if ((await sha256(raw)) !== chunk.sha256) throw new Error('Decompressed chunk failed SHA-256 verification')
-  return raw
+  return decompressor.decompress(blobPart, chunk.size, chunk.sha256, signal)
 }
 
 // Hold at most one future block. Capture rejection immediately while USB is busy.
-function prefetch(chunk: FlashOperation, onDownload: DownloadTiming, signal?: AbortSignal) {
-  return downloadChunk(chunk, onDownload, signal).then(
+function prefetch(chunk: FlashOperation, decompressor: XzDecompressor, onDownload: DownloadTiming, signal?: AbortSignal) {
+  return downloadChunk(chunk, decompressor, onDownload, signal).then(
     (data) => ({ data, error: undefined }),
     (error) => ({ data: undefined, error }),
   )
@@ -94,6 +160,7 @@ export class BrowserFlasher {
     }
     const timings: { step: string; seconds: number; bytes?: number }[] = []
     const downloadAbort = new AbortController()
+    const decompressor = new XzDecompressor()
     try {
       if (!manifest || !this.programmer || !this.target) throw new Error('The signed release is not ready')
       update({ phase: 'connect', detail: 'Select your device', progress: 0 })
@@ -117,11 +184,10 @@ export class BrowserFlasher {
       if (bootRequested) {
         const { installUboot, loadBootManifest, prepareUboot, readNorBackup, saveNorBackup } = await import('./uboot')
         update({ phase: 'identify', detail: 'Backing up boot firmware...', progress: 0 })
-        const bootManifest = await loadBootManifest()
-        const nor = await readNorBackup(device)
-        await saveNorBackup(serial, nor)
+        const [bootManifest, backup] = await Promise.all([loadBootManifest(), readNorBackup(device)])
+        await saveNorBackup(serial, backup.nor, backup.sha256)
         update({ phase: 'identify', detail: 'Checking boot firmware...', progress: 0 })
-        const boot = await prepareUboot(nor, bootManifest, (url, size, hash) => downloadVerified(url, size, hash, onDownload))
+        const boot = await prepareUboot(backup.nor, bootManifest, (url, size, hash) => downloadVerified(url, size, hash, onDownload), backup.sha256)
         const bootStart = performance.now()
         const detail = boot.bytes ? 'Installing boot firmware...' : 'Verifying boot firmware...'
         update({ phase: 'flash', detail, progress: 0 })
@@ -157,7 +223,7 @@ export class BrowserFlasher {
       }
       const programIndexes = operations.flatMap((op, index) => (op.operation === 'program' ? [index] : []))
       let programIndex = 0
-      let pending = programIndexes.length ? prefetch(operations[programIndexes[0]], onDownload, downloadAbort.signal) : undefined
+      let pending = programIndexes.length ? prefetch(operations[programIndexes[0]], decompressor, onDownload, downloadAbort.signal) : undefined
       let writtenTotal = 0
       for (const operation of operations) {
         const stepStart = performance.now()
@@ -171,7 +237,7 @@ export class BrowserFlasher {
         const result = await pending
         if (!result?.data) throw result?.error || new Error('Missing image block')
         const nextIndex = programIndexes[++programIndex]
-        pending = nextIndex === undefined ? undefined : prefetch(operations[nextIndex], onDownload, downloadAbort.signal)
+        pending = nextIndex === undefined ? undefined : prefetch(operations[nextIndex], decompressor, onDownload, downloadAbort.signal)
         const writeStart = performance.now()
         timings.push({ step: 'download_wait', seconds: (writeStart - stepStart) / 1000, bytes: operation.compressed_size })
         await device.program(operation.offset, result.data, (bytes) => updateProgress(writtenTotal + bytes))
@@ -191,6 +257,7 @@ export class BrowserFlasher {
       update({ phase: 'error', detail: 'Flashing stopped', progress: 0, error: errorMessage(error) })
     } finally {
       downloadAbort.abort()
+      decompressor.close()
       clearInterval(ticker)
       await device?.close()
       this.running = false
