@@ -5,6 +5,8 @@ import { type QdlDevice, NOR_TARGET } from './qdl'
 
 const NOR_SIZE = 32 * 1024 * 1024
 const SECTOR = 4096
+const textDecoder = new TextDecoder()
+const utf16Decoder = new TextDecoder('utf-16le')
 const PARTITIONS = new Set(['XBL', 'XBL_CONFIG', 'AOP', 'TZ', 'DEVCFG', 'HYP', 'QUP', 'TZAPPS', 'CPUCP', 'SHRM', 'PLAT'])
 type Range = { offset: number; size: number }
 type Input = Range & { name: string; sha256: string }
@@ -36,7 +38,7 @@ function hash(value: string) {
   requireValid(typeof value === 'string' && /^[a-f0-9]{64}$/.test(value), 'invalid firmware hash')
 }
 export function parseBootManifest(bytes: Uint8Array): BootManifest {
-  const value = JSON.parse(new TextDecoder().decode(bytes)) as BootManifest
+  const value = JSON.parse(textDecoder.decode(bytes)) as BootManifest
   requireValid(value?.manifest_version === 2 && value.product === 'asius-v0' && value.nor_size === NOR_SIZE, 'unsupported firmware manifest')
   hash(value.core_sha256)
   requireValid(Array.isArray(value.variants) && value.variants.length > 0 && value.variants.length <= 16, 'invalid firmware variants')
@@ -103,7 +105,7 @@ export async function loadBootManifest(): Promise<BootManifest> {
 function norPartitions(nor: Uint8Array): Map<string, Range> {
   requireValid(nor.length === NOR_SIZE, 'incomplete NOR backup')
   const header = nor.slice(SECTOR, 2 * SECTOR)
-  requireValid(new TextDecoder().decode(header.subarray(0, 8)) === 'EFI PART', 'invalid NOR GPT')
+  requireValid(textDecoder.decode(header.subarray(0, 8)) === 'EFI PART', 'invalid NOR GPT')
   const view = new DataView(header.buffer)
   const size = view.getUint32(12, true)
   const checksum = view.getUint32(16, true)
@@ -121,7 +123,7 @@ function norPartitions(nor: Uint8Array): Map<string, Range> {
     const part = new DataView(entry.buffer, entry.byteOffset, entry.byteLength)
     const first = Number(part.getBigUint64(32, true))
     const last = Number(part.getBigUint64(40, true))
-    const name = new TextDecoder('utf-16le').decode(entry.subarray(56)).replace(/\0+$/, '')
+    const name = utf16Decoder.decode(entry.subarray(56)).replace(/\0+$/, '')
     requireValid(!result.has(name) && first >= 6 && last >= first && last < NOR_SIZE / SECTOR - 5, 'invalid NOR partition')
     result.set(name, { offset: first * SECTOR, size: (last - first + 1) * SECTOR })
   }
@@ -202,7 +204,7 @@ export async function prepareUboot(nor: Uint8Array, manifest: BootManifest, down
     }
     if (!matches) continue
     const writes: Write[] = []
-    const existing = nor.slice(xbl.offset, xbl.offset + variant.template.size)
+    const existing = nor.subarray(xbl.offset, xbl.offset + variant.template.size)
     if ((await sha256(existing)) !== variant.result_sha256) {
       const template = await download(variant.template.url, variant.template.size, variant.template.sha256)
       const payload = new Uint8Array(template)
@@ -237,6 +239,7 @@ export async function prepareUboot(nor: Uint8Array, manifest: BootManifest, down
       writes.push({ offset: xbl.offset, payload: complete })
     }
     writes.push(...sectorWrites(variant.devcfg.offset, sources.get('DEVCFG')!, devcfg!))
+    if (!writes.length) return { writes, bytes: 0, norSha256: await sha256(nor) }
     const expectedNor = nor.slice()
     for (const write of writes) expectedNor.set(write.payload, write.offset)
     return { writes, bytes: writes.reduce((total, write) => total + write.payload.length, 0), norSha256: await sha256(expectedNor) }

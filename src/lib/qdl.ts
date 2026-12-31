@@ -65,8 +65,8 @@ function decodeXml(value: string): string {
   return value.replaceAll('&quot;', '"').replaceAll('&apos;', "'").replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&')
 }
 
-export function responseAttributes(bytes: Uint8Array): Record<string, string> {
-  const source = textDecoder.decode(bytes)
+export function responseAttributes(bytes: Uint8Array | string): Record<string, string> {
+  const source = typeof bytes === 'string' ? bytes : textDecoder.decode(bytes)
   const matches = [...source.matchAll(/<response\s+([^>]*?)\/?\s*>/g)]
   const attributes: Record<string, string> = {}
   for (const match of matches) {
@@ -77,8 +77,8 @@ export function responseAttributes(bytes: Uint8Array): Record<string, string> {
   return attributes
 }
 
-export function logMessages(bytes: Uint8Array): string[] {
-  const source = textDecoder.decode(bytes)
+export function logMessages(bytes: Uint8Array | string): string[] {
+  const source = typeof bytes === 'string' ? bytes : textDecoder.decode(bytes)
   return [...source.matchAll(/<log\s+[^>]*value="([^"]*)"[^>]*\/?\s*>/g)].map((match) => decodeXml(match[1]))
 }
 
@@ -187,9 +187,14 @@ export class SaharaClient {
         if (reply.byteLength < 32) throw new Error('Short Sahara programmer request')
         const offset = Number(view.getBigUint64(16, true))
         const length = Number(view.getBigUint64(24, true))
-        const payload = new Uint8Array(length)
-        if (offset < this.programmer.byteLength) {
-          payload.set(new Uint8Array(this.programmer, offset, Math.min(length, this.programmer.byteLength - offset)))
+        let payload: Uint8Array
+        if (offset + length <= this.programmer.byteLength) {
+          payload = new Uint8Array(this.programmer, offset, length)
+        } else {
+          payload = new Uint8Array(length)
+          if (offset < this.programmer.byteLength) {
+            payload.set(new Uint8Array(this.programmer, offset, this.programmer.byteLength - offset))
+          }
         }
         await this.usb.write(payload)
         continue
@@ -227,11 +232,11 @@ export class FirehoseClient {
     }
   }
 
-  private async waitForResponse(inactivityTimeoutMs = 6000): Promise<Uint8Array> {
-    const chunks: Uint8Array[] = []
+  private async waitForResponse(inactivityTimeoutMs = 6000): Promise<string> {
     let receivedBytes = 0
     let receivedPackets = 0
     let source = ''
+    let scanFrom = 0
     const decoder = new TextDecoder()
 
     // WebUSB transferIn cannot be cancelled. Keep exactly one read outstanding:
@@ -242,24 +247,21 @@ export class FirehoseClient {
         const chunk = await timeout(this.usb.read(), inactivityTimeoutMs)
         if (chunk.byteLength === 0) continue
 
-        chunks.push(chunk)
+        const unexpectedSahara = saharaPacketError(chunk)
+        if (unexpectedSahara) throw unexpectedSahara
+
         receivedBytes += chunk.byteLength
         receivedPackets += 1
         source += decoder.decode(chunk, { stream: true })
 
-        const unexpectedSahara = saharaPacketError(chunk)
-        if (unexpectedSahara) throw unexpectedSahara
-
-        if (/<response\b[^>]*\/>/.test(source)) {
-          const combined = new Uint8Array(receivedBytes)
-          let offset = 0
-          for (const item of chunks) {
-            combined.set(item, offset)
-            offset += item.byteLength
-          }
+        const tail = scanFrom > 0 ? source.slice(scanFrom) : source
+        if (/<response\b[^>]*\/>/.test(tail)) {
+          source += decoder.decode()
           if (receivedPackets > 1) console.debug(`Firehose response received after ${receivedPackets} USB packets (${receivedBytes} bytes)`)
-          return combined
+          return source
         }
+        const open = source.lastIndexOf('<response')
+        scanFrom = open >= 0 ? open : Math.max(0, source.length - 9)
       } catch (error) {
         if (!(error instanceof UsbTimeoutError)) throw error
         throw new Error(`Firehose response timed out after ${receivedPackets} packet(s) and ${receivedBytes} byte(s)`)
@@ -267,7 +269,7 @@ export class FirehoseClient {
     }
   }
 
-  private async send(commandBytes: Uint8Array, inactivityTimeoutMs = 6000): Promise<Uint8Array> {
+  private async send(commandBytes: Uint8Array, inactivityTimeoutMs = 6000): Promise<string> {
     // Drain startup logs while submitting the command. The programmer can
     // block its OUT endpoint until the host consumes pending IN traffic.
     const [reply] = await Promise.all([this.waitForResponse(inactivityTimeoutMs), timeout(this.usb.write(commandBytes), 6000)])
@@ -375,7 +377,7 @@ export class FirehoseClient {
     if (bytes.byteLength !== count * this.sectorSize) throw new Error('Firehose returned an invalid metadata length')
     const end = await this.waitForResponse()
     if (responseAttributes(end).value !== 'ACK') throw new Error('Firehose failed the metadata read')
-    return bytes.slice(offset % this.sectorSize, (offset % this.sectorSize) + size)
+    return bytes.subarray(offset % this.sectorSize, (offset % this.sectorSize) + size)
   }
 
   async erase(offset: number, size: number): Promise<void> {

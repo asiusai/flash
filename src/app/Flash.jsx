@@ -15,10 +15,10 @@ import systemUpdate from '../assets/system_update_c3.svg'
 import zadigCreateNewDevice from '../assets/zadig_create_new_device.png'
 import zadigForm from '../assets/zadig_form.png'
 
-// All images that need to be preloaded
+// Preload images needed on this platform; skip Windows Zadig screenshots elsewhere.
 const preloadImages = [
   asius, bolt, cable, deviceExclamation, deviceQuestion, done, exclamation,
-  systemUpdate, zadigCreateNewDevice, zadigForm, product
+  systemUpdate, product, ...(isWindows ? [zadigCreateNewDevice, zadigForm] : []),
 ]
 
 // Hidden preload component - renders all images offscreen so they're decoded and ready

@@ -130,9 +130,7 @@ export function compatibleStorage(info: StorageInfo, imageSize: number, sectorSi
 }
 
 export async function sha256(data: Uint8Array): Promise<string> {
-  const input = data.byteOffset === 0 && data.byteLength === data.buffer.byteLength && data.buffer instanceof ArrayBuffer
-    ? data.buffer
-    : data.slice().buffer
+  const input = data.buffer instanceof ArrayBuffer ? (data as Uint8Array<ArrayBuffer>) : new Uint8Array(data)
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', input))
   let hex = ''
   for (let i = 0; i < digest.length; i++) hex += HEX_BYTE[digest[i]]

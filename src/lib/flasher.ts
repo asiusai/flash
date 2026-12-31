@@ -4,7 +4,6 @@ import { compatibleStorage, downloadVerified, loadSignedManifest, sha256 } from 
 import { NOR_TARGET, QdlDevice, type StorageTarget } from './qdl'
 import { initializePersist } from './persist'
 import type { DownloadTiming } from './manifest'
-import { installUboot, loadBootManifest, prepareUboot, readNorBackup, saveNorBackup } from './uboot'
 
 export function latestManifestUrl(target: StorageTarget): string {
   return `https://dist.asius.ai/vamos/flash-${target.label.toLowerCase()}.json`
@@ -99,7 +98,11 @@ export class BrowserFlasher {
       if (!manifest || !this.programmer || !this.target) throw new Error('The signed release is not ready')
       update({ phase: 'connect', detail: 'Select your device', progress: 0 })
       const bootRequested = flashUboot || choice === 'bootloader'
-      device = new QdlDevice(new Uint8Array(this.programmer).buffer, bootRequested ? NOR_TARGET : this.target)
+      const programmerBuffer =
+        this.programmer.byteOffset === 0 && this.programmer.byteLength === this.programmer.buffer.byteLength && this.programmer.buffer instanceof ArrayBuffer
+          ? this.programmer.buffer
+          : new Uint8Array(this.programmer).buffer
+      device = new QdlDevice(programmerBuffer, bootRequested ? NOR_TARGET : this.target)
       // Keep requestDevice inside the button's user activation.
       await device.connect(() => {
         // Exclude time in the browser's device chooser. Include programmer
@@ -110,7 +113,9 @@ export class BrowserFlasher {
       })
       serial = device.serial
       timings.push({ step: 'connect', seconds: (performance.now() - started) / 1000 })
+      const PROGRESS_THROTTLE_MS = 100
       if (bootRequested) {
+        const { installUboot, loadBootManifest, prepareUboot, readNorBackup, saveNorBackup } = await import('./uboot')
         update({ phase: 'identify', detail: 'Backing up boot firmware...', progress: 0 })
         const bootManifest = await loadBootManifest()
         const nor = await readNorBackup(device)
@@ -120,7 +125,14 @@ export class BrowserFlasher {
         const bootStart = performance.now()
         const detail = boot.bytes ? 'Installing boot firmware...' : 'Verifying boot firmware...'
         update({ phase: 'flash', detail, progress: 0 })
-        await installUboot(device, boot, (written) => update({ phase: 'flash', detail, progress: written / boot.bytes }))
+        let lastBootUpdate = performance.now()
+        await installUboot(device, boot, (written) => {
+          const now = performance.now()
+          if (written >= boot.bytes || now - lastBootUpdate >= PROGRESS_THROTTLE_MS) {
+            lastBootUpdate = now
+            update({ phase: 'flash', detail, progress: boot.bytes ? written / boot.bytes : 1 })
+          }
+        })
         timings.push({ step: 'uboot', seconds: (performance.now() - bootStart) / 1000, bytes: boot.bytes })
         if (choice !== 'bootloader') await device.selectStorage(this.target)
       }
@@ -136,7 +148,13 @@ export class BrowserFlasher {
       const bytesTotal = operations.reduce((sum, op) => sum + (op.operation === 'program' ? op.size : 0), 0)
       // Downloads, writes, and verification alternate for each block. Show the
       // overall installation instead of flashing between these brief operations.
-      const updateProgress = (written: number) => update({ phase: 'flash', detail: 'Installing software...', progress: written / bytesTotal })
+      let lastProgressUpdate = -Infinity
+      const updateProgress = (written: number, force = false) => {
+        const now = performance.now()
+        if (!force && written < bytesTotal && now - lastProgressUpdate < PROGRESS_THROTTLE_MS) return
+        lastProgressUpdate = now
+        update({ phase: 'flash', detail: 'Installing software...', progress: bytesTotal ? written / bytesTotal : 0 })
+      }
       const programIndexes = operations.flatMap((op, index) => (op.operation === 'program' ? [index] : []))
       let programIndex = 0
       let pending = programIndexes.length ? prefetch(operations[programIndexes[0]], onDownload, downloadAbort.signal) : undefined
@@ -144,12 +162,12 @@ export class BrowserFlasher {
       for (const operation of operations) {
         const stepStart = performance.now()
         if (operation.operation === 'erase') {
-          updateProgress(writtenTotal)
+          updateProgress(writtenTotal, true)
           await device.erase(operation.offset, operation.size)
           timings.push({ step: 'erase', seconds: (performance.now() - stepStart) / 1000 })
           continue
         }
-        updateProgress(writtenTotal)
+        updateProgress(writtenTotal, true)
         const result = await pending
         if (!result?.data) throw result?.error || new Error('Missing image block')
         const nextIndex = programIndexes[++programIndex]
@@ -158,7 +176,7 @@ export class BrowserFlasher {
         timings.push({ step: 'download_wait', seconds: (writeStart - stepStart) / 1000, bytes: operation.compressed_size })
         await device.program(operation.offset, result.data, (bytes) => updateProgress(writtenTotal + bytes))
         timings.push({ step: 'write', seconds: (performance.now() - writeStart) / 1000, bytes: operation.size })
-        updateProgress(writtenTotal + operation.size)
+        updateProgress(writtenTotal + operation.size, true)
         const verifyStart = performance.now()
         await device.verify(operation.offset, operation.size, operation.sha256)
         timings.push({ step: 'verify', seconds: (performance.now() - verifyStart) / 1000, bytes: operation.size })
