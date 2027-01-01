@@ -205,7 +205,7 @@ export class BrowserFlasher {
           }
           return pending
         }
-        let boot
+        let boot: Awaited<ReturnType<typeof prepareUboot>>
         try {
           boot = await prepareUboot(backup.nor, bootManifest, downloadBoot, backup.sha256)
         } catch (error) {
