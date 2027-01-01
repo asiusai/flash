@@ -182,12 +182,39 @@ export class BrowserFlasher {
       timings.push({ step: 'connect', seconds: (performance.now() - started) / 1000 })
       const PROGRESS_THROTTLE_MS = 100
       if (bootRequested) {
-        const { installUboot, loadBootManifest, prepareUboot, readNorBackup, saveNorBackup } = await import('./uboot')
+        const {
+          installUboot,
+          loadBootManifest,
+          loadNorBackup,
+          prepareUboot,
+          readNorBackup,
+          saveNorBackup,
+          UnsupportedBootFirmwareError,
+        } = await import('./uboot')
         update({ phase: 'identify', detail: 'Backing up boot firmware...', progress: 0 })
         const [bootManifest, backup] = await Promise.all([loadBootManifest(), readNorBackup(device)])
         await saveNorBackup(serial, backup.nor, backup.sha256)
         update({ phase: 'identify', detail: 'Checking boot firmware...', progress: 0 })
-        const boot = await prepareUboot(backup.nor, bootManifest, (url, size, hash) => downloadVerified(url, size, hash, onDownload), backup.sha256)
+        const templates = new Map<string, Promise<Uint8Array>>()
+        const downloadBoot = (url: string, size: number, hash: string) => {
+          const key = `${url}:${size}:${hash}`
+          let pending = templates.get(key)
+          if (!pending) {
+            pending = downloadVerified(url, size, hash, onDownload)
+            templates.set(key, pending)
+          }
+          return pending
+        }
+        let boot
+        try {
+          boot = await prepareUboot(backup.nor, bootManifest, downloadBoot, backup.sha256)
+        } catch (error) {
+          if (!(error instanceof UnsupportedBootFirmwareError)) throw error
+          const saved = await loadNorBackup(serial, backup.nor, bootManifest)
+          if (!saved) throw error
+          update({ phase: 'identify', detail: 'Recovering boot firmware from backup...', progress: 0 })
+          boot = await prepareUboot(backup.nor, bootManifest, downloadBoot, backup.sha256, saved)
+        }
         const bootStart = performance.now()
         const detail = boot.bytes ? 'Installing boot firmware...' : 'Verifying boot firmware...'
         update({ phase: 'flash', detail, progress: 0 })

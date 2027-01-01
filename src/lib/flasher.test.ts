@@ -3,14 +3,22 @@ import type { FlashStatus } from '../types'
 import { BrowserFlasher } from './flasher'
 import { STORAGE_TARGETS } from './qdl'
 
-const { device, download, boot, manifestUrls } = vi.hoisted(() => ({
-  device: {
-    serial: 'test', usbConnection: 'USB 3', writeBytesPerSecond: undefined as number | undefined,
-    connect: vi.fn(), program: vi.fn(), erase: vi.fn(), verify: vi.fn(),
-    close: vi.fn(), reset: vi.fn(), selectStorage: vi.fn(), getStorageInfo: vi.fn(),
-  },
-  download: vi.fn(), boot: vi.fn(), manifestUrls: [] as string[],
-}))
+const { device, download, boot, loadNorBackup, prepareUboot, UnsupportedBootFirmwareError, manifestUrls } = vi.hoisted(() => {
+  class UnsupportedBootFirmwareError extends Error {
+    constructor() {
+      super('This boot firmware revision is not supported. Nothing was written.')
+    }
+  }
+  return {
+    device: {
+      serial: 'test', usbConnection: 'USB 3', writeBytesPerSecond: undefined as number | undefined,
+      connect: vi.fn(), program: vi.fn(), erase: vi.fn(), verify: vi.fn(),
+      close: vi.fn(), reset: vi.fn(), selectStorage: vi.fn(), getStorageInfo: vi.fn(),
+    },
+    download: vi.fn(), boot: vi.fn(), loadNorBackup: vi.fn(), prepareUboot: vi.fn(),
+    UnsupportedBootFirmwareError, manifestUrls: [] as string[],
+  }
+})
 vi.mock('./qdl', async importOriginal => ({
   ...await importOriginal<typeof import('./qdl')>(),
   QdlDevice: vi.fn(function QdlDeviceMock() { return device }),
@@ -19,8 +27,10 @@ vi.mock('xz-decompress', () => ({ XzReadableStream: vi.fn(function XzMock(stream
 vi.mock('./persist', () => ({ initializePersist: vi.fn().mockResolvedValue(false) }))
 vi.mock('./uboot', () => ({
   loadBootManifest: vi.fn(), readNorBackup: vi.fn().mockResolvedValue({ nor: new Uint8Array(0), sha256: 'hash' }), saveNorBackup: vi.fn(),
-  prepareUboot: vi.fn().mockResolvedValue({ writes: [], bytes: 0, norSha256: 'hash' }),
+  loadNorBackup,
+  prepareUboot,
   installUboot: boot,
+  UnsupportedBootFirmwareError,
 }))
 vi.mock('./manifest', () => {
   const chunk = { operation: 'program', offset: 0, size: 4096, sha256: 'hash', compressed_size: 4096, compressed_sha256: 'hash', url: 'chunk' }
@@ -57,6 +67,8 @@ beforeEach(() => {
   })
   device.verify.mockImplementation(() => pause(200))
   device.reset.mockImplementation(() => pause(300))
+  prepareUboot.mockResolvedValue({ writes: [], bytes: 0, norSha256: 'hash' })
+  loadNorBackup.mockResolvedValue(undefined)
 })
 afterEach(() => {
   vi.useRealTimers()
@@ -143,4 +155,31 @@ test.each([['base', false], ['base', true], ['bootloader', true]] as const)('fla
   expect(boot).toHaveBeenCalledTimes(uboot ? 1 : 0)
   expect(device.program.mock.calls.map(call => call[0])).toEqual(choice === 'bootloader' ? [] : [0, 4096])
   expect(device.erase).toHaveBeenCalledTimes(choice === 'bootloader' ? 0 : 1)
+})
+
+test('recovers interrupted U-Boot XBL install from IndexedDB NOR backup without re-downloading template', async () => {
+  const { statuses, flasher } = await prepare()
+  const savedBackup = new Uint8Array(32)
+  const recovered = { writes: [{ offset: 0x100000, payload: new Uint8Array(4096) }], bytes: 4096, norSha256: 'recovered' }
+  loadNorBackup.mockResolvedValueOnce(savedBackup)
+  prepareUboot
+    .mockImplementationOnce(async (_nor, _manifest, downloadTemplate) => {
+      await downloadTemplate('https://example.test/uboot.bin', 4096, 'tpl')
+      throw new UnsupportedBootFirmwareError()
+    })
+    .mockImplementationOnce(async (_nor, _manifest, downloadTemplate, _digest, backup) => {
+      await downloadTemplate('https://example.test/uboot.bin', 4096, 'tpl')
+      expect(backup).toBe(savedBackup)
+      return recovered
+    })
+  const running = flasher.run('bootloader')
+  await vi.advanceTimersByTimeAsync(12000)
+  await running
+  expect(loadNorBackup).toHaveBeenCalledOnce()
+  expect(prepareUboot).toHaveBeenCalledTimes(2)
+  // Programmer download in prepare() + single cached template download during recovery.
+  expect(download).toHaveBeenCalledTimes(2)
+  expect(boot).toHaveBeenCalledWith(device, recovered, expect.any(Function))
+  expect(statuses.some(status => status.detail === 'Recovering boot firmware from backup...')).toBe(true)
+  expect(statuses.at(-1)?.phase).toBe('done')
 })

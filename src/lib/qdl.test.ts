@@ -1,5 +1,6 @@
 import { describe, expect, test, vi } from 'vitest'
 import { FirehoseClient, NOR_TARGET, QdlDevice, targetMatchesStorage, STORAGE_TARGETS, SaharaClient, logMessages, responseAttributes } from './qdl'
+import { WebUsbTransport } from './webusb'
 
 test('write speed includes acknowledgements but excludes time between writes', async () => {
   let now = 0
@@ -38,10 +39,12 @@ const encode = (value: string) => new TextEncoder().encode(value)
 
 class TranscriptTransport {
   readonly writes: { bytes: Uint8Array; wait: boolean }[] = []
+  readonly readLengths: (number | undefined)[] = []
 
   constructor(private readonly reads: Uint8Array[]) {}
 
-  async read(): Promise<Uint8Array> {
+  async read(length?: number): Promise<Uint8Array> {
+    this.readLengths.push(length)
     const next = this.reads.shift()
     if (!next) throw new Error('Unexpected transcript read')
     return next
@@ -209,7 +212,182 @@ describe('Firehose XML responses', () => {
     const client = new SaharaClient(transport, new ArrayBuffer(0))
 
     await expect(client.detectMode()).resolves.toBe('sahara')
+    expect(transport.readLengths).toEqual([undefined, undefined])
     expect(Array.from(transport.writes[0].bytes)).toEqual(Array.from(saharaPacket(0x13, 0x08)))
+  })
+
+  test('recovers immediately from short (< 48 B) Sahara packets over WebUsbTransport', async () => {
+    const hello = saharaPacket(0x01, 0x30, 2, 1, 0, 0, 1, 2, 3, 4, 5, 6)
+    const endTransfer = saharaPacket(0x04, 0x10, 0x0d, 1) // 16 B
+    const readData64 = saharaPacket(0x12, 0x20, 0x0d, 0, 0, 0, 0x1000, 0) // 32 B
+    for (const shortPacket of [endTransfer, readData64]) {
+      const transferIn = vi
+        .fn()
+        .mockResolvedValueOnce({ status: 'ok', data: new DataView(shortPacket.buffer) })
+        .mockResolvedValueOnce({ status: 'ok', data: new DataView(hello.buffer) })
+      const transferOut = vi.fn(async (_ep: number, data: Uint8Array) => ({ status: 'ok', bytesWritten: data.byteLength }))
+      const usbDevice = {
+        opened: true,
+        configuration: { interfaces: [{ claimed: true, alternate: { endpoints: [
+          { direction: 'in', type: 'bulk', endpointNumber: 1, packetSize: 512 },
+          { direction: 'out', type: 'bulk', endpointNumber: 2, packetSize: 512 },
+        ] } }] },
+        transferIn,
+        transferOut,
+        close: vi.fn(),
+      }
+      vi.stubGlobal('navigator', { usb: { requestDevice: vi.fn().mockResolvedValue(usbDevice) } })
+      try {
+        const transport = new WebUsbTransport()
+        await transport.connect()
+        const client = new SaharaClient(transport, new ArrayBuffer(0))
+        await expect(client.detectMode()).resolves.toBe('sahara')
+        expect(transferIn).toHaveBeenCalledTimes(2)
+        expect(transferOut).toHaveBeenCalledOnce()
+      } finally {
+        vi.unstubAllGlobals()
+      }
+    }
+  })
+
+  test('fails immediately when Sahara returns a short packet after switching to image-transfer mode', async () => {
+    const transport = new TranscriptTransport([
+      saharaPacket(0x0b, 0x08), // COMMAND_READY
+      saharaPacket(0x0e, 0x10, 1, 4), // EXECUTE_RESPONSE (length = 4)
+      saharaPacket(0xc75a946d), // chip serial
+      saharaPacket(0x04, 0x10, 0x0d, 1), // 16 B END_TRANSFER instead of 48 B HELLO
+    ])
+    const client = new SaharaClient(transport, new ArrayBuffer(0))
+    await expect(client.uploadProgrammer()).rejects.toThrow('image-transfer mode')
+    expect(transport.readLengths).toEqual([undefined, undefined, 4, undefined])
+  })
+
+  test('consumes trailing </data> split after /> before reading raw sectors', async () => {
+    const raw = new Uint8Array(4096).map((_, index) => (index * 7 + 3) & 0xff)
+    const transport = new TranscriptTransport([
+      encode('<?xml version="1.0" ?><data><response value="ACK" rawmode="true" />'),
+      encode('</data>'),
+      raw,
+      encode('<?xml version="1.0" ?><data><response value="ACK" rawmode="false" />'),
+      encode('\n</da'),
+      encode('ta>'),
+    ])
+    const client = new FirehoseClient(transport, STORAGE_TARGETS[0])
+    expect(await client.read(0, 4096)).toEqual(raw)
+    expect(transport.readLengths).toEqual([undefined, undefined, 4096, undefined, undefined, undefined])
+  })
+
+  test('aborts program write loop immediately on early Firehose NAK even if OUT stalls', async () => {
+    vi.useFakeTimers()
+    try {
+      let sendNak: (() => void) | undefined
+      const nakReady = new Promise<Uint8Array>((resolve) => {
+        sendNak = () => resolve(document('<response value="NAK" />'))
+      })
+      let readCount = 0
+      let writeCount = 0
+      const transport = {
+        read: vi.fn(() => {
+          readCount += 1
+          if (readCount === 1) return Promise.resolve(document('<response value="ACK" rawmode="true" />'))
+          return nakReady
+        }),
+        write: vi.fn((bytes: Uint8Array) => {
+          writeCount += 1
+          // Write 1: <program> XML, Write 2: chunk 1, Write 3: chunk 1 ZLP, Write 4: chunk 2 stalls while device sends NAK.
+          if (writeCount === 4) {
+            sendNak?.()
+            return new Promise<void>(() => {})
+          }
+          expect(bytes).toBeInstanceOf(Uint8Array)
+          return Promise.resolve()
+        }),
+      }
+      const client = new FirehoseClient(transport, STORAGE_TARGETS[0])
+      const payload = new Uint8Array(3 * 65536)
+      const progress: number[] = []
+
+      await expect(client.program(0, payload, (written) => progress.push(written))).rejects.toThrow('Firehose failed the write at sector 0')
+      expect(progress).toEqual([65536])
+      // Must not attempt chunk 3 after early NAK.
+      expect(transport.write).toHaveBeenCalledTimes(4)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  test('times out program when a chunk write stalls on the OUT endpoint', async () => {
+    vi.useFakeTimers()
+    try {
+      let readCount = 0
+      let writeCount = 0
+      const transport = {
+        read: vi.fn(() => {
+          readCount += 1
+          if (readCount === 1) return Promise.resolve(document('<response value="ACK" rawmode="true" />'))
+          return new Promise<Uint8Array>(() => {})
+        }),
+        write: vi.fn(() => {
+          writeCount += 1
+          if (writeCount === 1) return Promise.resolve()
+          return new Promise<void>(() => {})
+        }),
+      }
+      const client = new FirehoseClient(transport, STORAGE_TARGETS[0])
+      const pending = client.program(4096, new Uint8Array(4096), () => {})
+      const expectation = expect(pending).rejects.toThrow('Firehose write timed out at sector 1')
+      await vi.advanceTimersByTimeAsync(30_000)
+      await expectation
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  test('populates device serial from storage.serial_num when reconnecting in Firehose mode', async () => {
+    const info = {
+      block_size: 4096, total_blocks: 8192, mem_type: 'NOR', manufacturer_id: 0,
+      num_physical: 0, page_size: 4096, prod_name: '', serial_num: 0x1234abcd,
+    }
+    vi.spyOn(WebUsbTransport.prototype, 'connect').mockResolvedValue(undefined)
+    vi.spyOn(WebUsbTransport.prototype, 'reconnect').mockResolvedValue(undefined)
+    vi.spyOn(SaharaClient.prototype, 'detectMode').mockResolvedValueOnce('firehose').mockResolvedValueOnce('silent')
+    vi.spyOn(FirehoseClient.prototype, 'probe').mockResolvedValue(undefined)
+    vi.spyOn(FirehoseClient.prototype, 'configure').mockResolvedValue(undefined)
+    vi.spyOn(FirehoseClient.prototype, 'getStorageInfo').mockResolvedValue(info)
+    try {
+      const first = new QdlDevice(new ArrayBuffer(0), NOR_TARGET)
+      await first.connect()
+      expect(first.serial).toBe('0x1234abcd')
+
+      const second = new QdlDevice(new ArrayBuffer(0), NOR_TARGET)
+      await second.connect()
+      expect(second.serial).toBe('0x1234abcd')
+    } finally {
+      vi.restoreAllMocks()
+    }
+  })
+
+  test('keeps Sahara chip serial instead of overwriting it with storage.serial_num', async () => {
+    const info = {
+      block_size: 4096, total_blocks: 8192, mem_type: 'NOR', manufacturer_id: 0,
+      num_physical: 0, page_size: 4096, prod_name: '', serial_num: 1663215,
+    }
+    vi.spyOn(WebUsbTransport.prototype, 'connect').mockResolvedValue(undefined)
+    vi.spyOn(SaharaClient.prototype, 'detectMode').mockResolvedValue('sahara')
+    vi.spyOn(SaharaClient.prototype, 'uploadProgrammer').mockImplementation(async function (this: SaharaClient) {
+      this.serial = '0xc75a946d'
+    })
+    vi.spyOn(FirehoseClient.prototype, 'configure').mockResolvedValue(undefined)
+    vi.spyOn(FirehoseClient.prototype, 'getStorageInfo').mockResolvedValue(info)
+    try {
+      const device = new QdlDevice(new ArrayBuffer(0), NOR_TARGET)
+      await device.connect()
+      expect(device.serial).toBe('0xc75a946d')
+    } finally {
+      vi.restoreAllMocks()
+    }
   })
 })
 

@@ -173,7 +173,121 @@ function sectorWrites(offset: number, current: Uint8Array, target: Uint8Array): 
 
 export type PreparedBoot = { writes: Write[]; bytes: number; norSha256: string }
 
-export async function prepareUboot(nor: Uint8Array, manifest: BootManifest, download = downloadVerified, norDigest?: string): Promise<PreparedBoot> {
+export class UnsupportedBootFirmwareError extends Error {
+  constructor() {
+    super('This boot firmware revision is not supported. Nothing was written.')
+  }
+}
+
+function rangesEqual(a: Uint8Array, b: Uint8Array, start: number, end: number): boolean {
+  let i = start
+  if ((a.byteOffset + i) % 4 === 0 && (b.byteOffset + i) % 4 === 0) {
+    const words = Math.floor((end - i) / 4)
+    if (words > 0) {
+      const wa = new Uint32Array(a.buffer, a.byteOffset + i, words)
+      const wb = new Uint32Array(b.buffer, b.byteOffset + i, words)
+      for (let w = 0; w < words; w++) {
+        if (wa[w] !== wb[w]) return false
+      }
+      i += words * 4
+    }
+  }
+  for (; i < end; i++) {
+    if (a[i] !== b[i]) return false
+  }
+  return true
+}
+
+async function matchVariantNonXbl(
+  nor: Uint8Array,
+  parts: Map<string, Range>,
+  variant: BootVariant,
+  rangeHash: (offset: number, size: number) => Promise<string>,
+): Promise<{ xbl: Range; sources: Map<string, Uint8Array>; devcfg: Uint8Array } | undefined> {
+  const xbl = parts.get('XBL')
+  if (!xbl || xbl.offset !== variant.xbl.offset || xbl.size !== variant.xbl.size) return undefined
+  const sources = new Map<string, Uint8Array>()
+  let devcfg: Uint8Array | undefined
+  for (const input of variant.reads) {
+    const part = parts.get(input.name)
+    if (!part || part.offset !== input.offset || (input.name !== 'XBL' ? part.size !== input.size : input.size > part.size)) {
+      return undefined
+    }
+    const data = nor.subarray(input.offset, input.offset + input.size)
+    // A current XBL or DEVCFG is accepted after every other boot partition matches.
+    if (input.name === 'DEVCFG') {
+      try {
+        devcfg = await changedDevcfg(nor, variant.devcfg)
+      } catch {
+        return undefined
+      }
+    } else if (input.name !== 'XBL' && (await rangeHash(input.offset, input.size)) !== input.sha256) {
+      return undefined
+    }
+    sources.set(input.name, data)
+  }
+  return { xbl, sources, devcfg: devcfg! }
+}
+
+async function backupMatchesNorOutsideXbl(current: Uint8Array, backup: Uint8Array, variant: BootVariant): Promise<boolean> {
+  if (current.length !== NOR_SIZE || backup.length !== NOR_SIZE) return false
+  const skipped: Range[] = [variant.xbl]
+  if (!rangesEqual(current, backup, variant.devcfg.offset, variant.devcfg.offset + variant.devcfg.size)) {
+    try {
+      await changedDevcfg(backup, variant.devcfg)
+    } catch {
+      return false
+    }
+    skipped.push(variant.devcfg)
+  }
+  skipped.sort((a, b) => a.offset - b.offset)
+  let cursor = 0
+  for (const range of skipped) {
+    if (range.offset > cursor && !rangesEqual(current, backup, cursor, range.offset)) return false
+    cursor = Math.max(cursor, range.offset + range.size)
+  }
+  return cursor >= NOR_SIZE || rangesEqual(current, backup, cursor, NOR_SIZE)
+}
+
+async function buildXblPayload(
+  sourceNor: Uint8Array,
+  variant: BootVariant,
+  template: Uint8Array,
+  sourceXblHash?: string,
+): Promise<Uint8Array | undefined> {
+  const payload = new Uint8Array(template)
+  const xblRead = variant.reads.find((r) => r.name === 'XBL')!
+  const xblDigest = sourceXblHash ?? (await sha256(sourceNor.subarray(xblRead.offset, xblRead.offset + xblRead.size)))
+  if (xblDigest === xblRead.sha256) {
+    const sources = new Map<string, Uint8Array>()
+    for (const input of variant.reads) sources.set(input.name, sourceNor.subarray(input.offset, input.offset + input.size))
+    for (const decoded of variant.decode) {
+      const source = sources.get(decoded.source)!
+      const data = await decompress(source.subarray(decoded.offset, decoded.offset + decoded.size), decoded.output_size)
+      requireValid((await sha256(data)) === decoded.sha256, 'decompressed firmware hash mismatch')
+      sources.set(decoded.name, data)
+    }
+    for (const copy of variant.copies) {
+      const source = sources.get(copy.source)!
+      for (let i = 0; i < copy.size; i++) payload[copy.target + i] = source[copy.offset + i] ^ copy.xor
+    }
+    requireValid((await sha256(payload)) === variant.result_sha256, 'generated firmware differs from the validated image')
+    return payload
+  }
+  // Another U-Boot build, or an interrupted installation: the device firmware
+  // ranges can already be in place. The signed result hash decides.
+  const existing = sourceNor.subarray(variant.xbl.offset, variant.xbl.offset + variant.template.size)
+  for (const copy of variant.copies) payload.set(existing.subarray(copy.target, copy.target + copy.size), copy.target)
+  return (await sha256(payload)) === variant.result_sha256 ? payload : undefined
+}
+
+export async function prepareUboot(
+  nor: Uint8Array,
+  manifest: BootManifest,
+  download = downloadVerified,
+  norDigest?: string,
+  backup?: Uint8Array,
+): Promise<PreparedBoot> {
   const parts = norPartitions(nor)
   const hashCache = new Map<string, string>()
   const rangeHash = async (offset: number, size: number) => {
@@ -186,100 +300,150 @@ export async function prepareUboot(nor: Uint8Array, manifest: BootManifest, down
     return digest
   }
   for (const variant of manifest.variants) {
-    const xbl = parts.get('XBL')
-    if (!xbl || xbl.offset !== variant.xbl.offset || xbl.size !== variant.xbl.size) continue
-    const sources = new Map<string, Uint8Array>()
-    let matches = true
-    let devcfg: Uint8Array | undefined
-    for (const input of variant.reads) {
-      const part = parts.get(input.name)
-      if (!part || part.offset !== input.offset || (input.name !== 'XBL' ? part.size !== input.size : input.size > part.size)) {
-        matches = false
-        break
-      }
-      const data = nor.subarray(input.offset, input.offset + input.size)
-      // A current XBL or DEVCFG is accepted after every other boot partition matches.
-      if (input.name === 'DEVCFG') {
-        try {
-          devcfg = await changedDevcfg(nor, variant.devcfg)
-        } catch {
-          matches = false
-          break
-        }
-      } else if (input.name !== 'XBL' && (await rangeHash(input.offset, input.size)) !== input.sha256) {
-        matches = false
-        break
-      }
-      sources.set(input.name, data)
-    }
-    if (!matches) continue
+    const matched = await matchVariantNonXbl(nor, parts, variant, rangeHash)
+    if (!matched) continue
+    const { xbl, sources, devcfg } = matched
     const writes: Write[] = []
-    const existing = nor.subarray(xbl.offset, xbl.offset + variant.template.size)
     if ((await rangeHash(xbl.offset, variant.template.size)) !== variant.result_sha256) {
       const template = await download(variant.template.url, variant.template.size, variant.template.sha256)
-      const payload = new Uint8Array(template)
       for (const copy of variant.copies) {
         requireValid(
-          payload.subarray(copy.target, copy.target + copy.size).every((byte) => byte === 0),
+          template.subarray(copy.target, copy.target + copy.size).every((byte) => byte === 0),
           'template contains device firmware',
         )
       }
       const xblRead = variant.reads.find((r) => r.name === 'XBL')!
-      if ((await rangeHash(xblRead.offset, xblRead.size)) === xblRead.sha256) {
-        for (const decoded of variant.decode) {
-          const source = sources.get(decoded.source)!
-          const data = await decompress(source.subarray(decoded.offset, decoded.offset + decoded.size), decoded.output_size)
-          requireValid((await sha256(data)) === decoded.sha256, 'decompressed firmware hash mismatch')
-          sources.set(decoded.name, data)
-        }
-        for (const copy of variant.copies) {
-          const source = sources.get(copy.source)!
-          for (let i = 0; i < copy.size; i++) payload[copy.target + i] = source[copy.offset + i] ^ copy.xor
-        }
-        requireValid((await sha256(payload)) === variant.result_sha256, 'generated firmware differs from the validated image')
-      } else {
-        // Another U-Boot build, or an interrupted installation: the device firmware
-        // ranges can already be in place. The signed result hash decides.
-        for (const copy of variant.copies) payload.set(existing.subarray(copy.target, copy.target + copy.size), copy.target)
-        if ((await sha256(payload)) !== variant.result_sha256) continue
+      let payload = await buildXblPayload(nor, variant, template, await rangeHash(xblRead.offset, xblRead.size))
+      let xblSource = nor
+      if (!payload && backup && (await backupMatchesNorOutsideXbl(nor, backup, variant))) {
+        payload = await buildXblPayload(backup, variant, template)
+        xblSource = backup
       }
+      if (!payload) continue
       // Match the CLI: program the complete XBL, including its original tail.
       // This preserves board data even when the programmer rounds erase blocks.
-      const complete = nor.slice(xbl.offset, xbl.offset + xbl.size)
+      const complete = xblSource.slice(xbl.offset, xbl.offset + xbl.size)
       complete.set(payload)
       writes.push({ offset: xbl.offset, payload: complete })
     }
-    writes.push(...sectorWrites(variant.devcfg.offset, sources.get('DEVCFG')!, devcfg!))
+    writes.push(...sectorWrites(variant.devcfg.offset, sources.get('DEVCFG')!, devcfg))
     if (!writes.length) return { writes, bytes: 0, norSha256: norDigest ?? (await sha256(nor)) }
     const expectedNor = nor.slice()
     for (const write of writes) expectedNor.set(write.payload, write.offset)
     return { writes, bytes: writes.reduce((total, write) => total + write.payload.length, 0), norSha256: await sha256(expectedNor) }
   }
-  throw new Error('This boot firmware revision is not supported. Nothing was written.')
+  throw new UnsupportedBootFirmwareError()
+}
+
+const BACKUP_DB_NAME = 'asius-flash-backups'
+const BACKUP_STORE_NAME = 'nor'
+
+function backupKeyPrefix(serial: string): string {
+  return `asius-${serial.replace(/[^a-zA-Z0-9-]/g, '_')}-nor-`
+}
+
+function openBackupDb(): Promise<IDBDatabase> {
+  return new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open(BACKUP_DB_NAME, 1)
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains(BACKUP_STORE_NAME)) {
+        request.result.createObjectStore(BACKUP_STORE_NAME)
+      }
+    }
+    request.onsuccess = () => resolve(request.result)
+    request.onerror = () => reject(request.error)
+  })
 }
 
 export async function saveNorBackup(serial: string, nor: Uint8Array, precomputedDigest?: string): Promise<void> {
   const digest = precomputedDigest ?? (await sha256(nor))
-  const name = `asius-${serial.replace(/[^a-zA-Z0-9-]/g, '_')}-nor-${digest.slice(0, 16)}.bin`
-  const database = await new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open('asius-flash-backups', 1)
-    request.onupgradeneeded = () => request.result.createObjectStore('nor')
-    request.onsuccess = () => resolve(request.result)
-    request.onerror = () => reject(request.error)
-  })
+  const name = `${backupKeyPrefix(serial)}${digest.slice(0, 16)}.bin`
+  const database = await openBackupDb()
   try {
     await new Promise<void>((resolve, reject) => {
-      const tx = database.transaction('nor', 'readwrite')
-      tx.objectStore('nor').put(nor, name)
+      const tx = database.transaction(BACKUP_STORE_NAME, 'readwrite')
+      tx.objectStore(BACKUP_STORE_NAME).put(nor, name)
       tx.oncomplete = () => resolve()
       tx.onerror = tx.onabort = () => reject(tx.error || new Error('Cannot save NOR backup'))
     })
     const saved = await new Promise<Uint8Array>((resolve, reject) => {
-      const request = database.transaction('nor').objectStore('nor').get(name)
+      const request = database.transaction(BACKUP_STORE_NAME).objectStore(BACKUP_STORE_NAME).get(name)
       request.onsuccess = () => resolve(request.result)
       request.onerror = () => reject(request.error)
     })
     requireValid((await sha256(saved)) === digest, 'saved NOR backup verification failed')
+  } finally {
+    database.close()
+  }
+}
+
+export async function loadNorBackup(serial: string, nor: Uint8Array, manifest: BootManifest): Promise<Uint8Array | undefined> {
+  if (typeof indexedDB === 'undefined') return undefined
+  let parts: Map<string, Range>
+  try {
+    parts = norPartitions(nor)
+  } catch {
+    return undefined
+  }
+  const hashCache = new Map<string, string>()
+  const rangeHash = async (offset: number, size: number) => {
+    const key = `${offset}:${size}`
+    let digest = hashCache.get(key)
+    if (!digest) {
+      digest = await sha256(nor.subarray(offset, offset + size))
+      hashCache.set(key, digest)
+    }
+    return digest
+  }
+  const variants: BootVariant[] = []
+  for (const variant of manifest.variants) {
+    if (await matchVariantNonXbl(nor, parts, variant, rangeHash)) variants.push(variant)
+  }
+  if (!variants.length) return undefined
+
+  const database = await openBackupDb()
+  try {
+    const keys = await new Promise<IDBValidKey[]>((resolve, reject) => {
+      const request = database.transaction(BACKUP_STORE_NAME).objectStore(BACKUP_STORE_NAME).getAllKeys()
+      request.onsuccess = () => resolve(request.result)
+      request.onerror = () => reject(request.error)
+    })
+    const prefix = serial && serial !== 'unknown' ? backupKeyPrefix(serial) : undefined
+    const ordered = [
+      ...(prefix ? keys.filter((key) => typeof key === 'string' && key.startsWith(prefix)) : []),
+      ...keys.filter((key) => !(prefix && typeof key === 'string' && key.startsWith(prefix))),
+    ]
+    let fallback: Uint8Array | undefined
+    for (const key of ordered) {
+      const candidate = await new Promise<unknown>((resolve, reject) => {
+        const request = database.transaction(BACKUP_STORE_NAME).objectStore(BACKUP_STORE_NAME).get(key)
+        request.onsuccess = () => resolve(request.result)
+        request.onerror = () => reject(request.error)
+      })
+      const saved =
+        candidate instanceof Uint8Array
+          ? candidate
+          : ArrayBuffer.isView(candidate)
+            ? new Uint8Array(candidate.buffer, candidate.byteOffset, candidate.byteLength)
+            : candidate instanceof ArrayBuffer
+              ? new Uint8Array(candidate)
+              : undefined
+      if (!saved || saved.length !== NOR_SIZE) continue
+      for (const variant of variants) {
+        if (!(await backupMatchesNorOutsideXbl(nor, saved, variant))) continue
+        const xblRead = variant.reads.find((r) => r.name === 'XBL')!
+        if ((await sha256(saved.subarray(xblRead.offset, xblRead.offset + xblRead.size))) === xblRead.sha256) {
+          return saved
+        }
+        if ((await sha256(saved.subarray(variant.xbl.offset, variant.xbl.offset + variant.template.size))) === variant.result_sha256) {
+          return saved
+        }
+        if (!fallback && !rangesEqual(nor, saved, variant.xbl.offset, variant.xbl.offset + variant.xbl.size)) {
+          fallback = saved
+        }
+      }
+    }
+    return fallback
   } finally {
     database.close()
   }

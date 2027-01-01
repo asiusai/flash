@@ -90,9 +90,12 @@ export class WebUsbTransport {
         const want = Math.min(maxTransfer, Math.ceil((length - received) / this.packetSize) * this.packetSize)
         const transfer = await this.device.transferIn(this.endpointIn.endpointNumber, want)
         if (transfer.status !== 'ok' || !transfer.data) throw new Error(`USB read failed: ${transfer.status}`)
-        if (transfer.data.byteLength === 0) continue
-        chunks.push(new Uint8Array(transfer.data.buffer, transfer.data.byteOffset, transfer.data.byteLength))
-        received += transfer.data.byteLength
+        const chunkLength = transfer.data.byteLength
+        if (chunkLength === 0) break
+        chunks.push(new Uint8Array(transfer.data.buffer, transfer.data.byteOffset, chunkLength))
+        received += chunkLength
+        // A USB short packet (< maxPacketSize, or ending with a short packet) ends the transfer.
+        if (chunkLength % this.packetSize !== 0) break
       }
       if (chunks.length === 1) return chunks[0]
       const result = new Uint8Array(received)

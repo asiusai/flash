@@ -1,9 +1,9 @@
 import { readFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
-import { describe, expect, test } from 'vitest'
+import { afterEach, describe, expect, test, vi } from 'vitest'
 import { sha256 } from './manifest'
 import { crc32 } from './persist'
-import { type BootManifest, parseBootManifest, prepareUboot } from './uboot'
+import { type BootManifest, UnsupportedBootFirmwareError, loadNorBackup, parseBootManifest, prepareUboot, saveNorBackup } from './uboot'
 
 const encode = (value: unknown) => new TextEncoder().encode(JSON.stringify(value))
 async function fixture() {
@@ -180,6 +180,147 @@ test('rejects duplicate or missing boot-chain checks', async () => {
   const { manifest } = await fixture()
   manifest.variants[0].reads[1].name = 'XBL'
   expect(() => parseBootManifest(encode(manifest))).toThrow('duplicate')
+})
+
+function installFakeIndexedDb() {
+  const stores = new Map<string, Map<string, unknown>>()
+  const makeRequest = <T>(run: () => T) => {
+    const request: { result?: T; error?: Error | null; onsuccess?: () => void; onerror?: () => void } = {}
+    queueMicrotask(() => {
+      try {
+        request.result = run()
+        request.onsuccess?.()
+      } catch (error) {
+        request.error = error instanceof Error ? error : new Error(String(error))
+        request.onerror?.()
+      }
+    })
+    return request
+  }
+  const fakeIndexedDb = {
+    open(name: string) {
+      const request: {
+        result?: unknown
+        error?: Error | null
+        onupgradeneeded?: () => void
+        onsuccess?: () => void
+        onerror?: () => void
+      } = {}
+      queueMicrotask(() => {
+        const created = !stores.has(name)
+        const data = stores.get(name) ?? new Map<string, unknown>()
+        stores.set(name, data)
+        const db = {
+          objectStoreNames: { contains: (storeName: string) => storeName === 'nor' && !created },
+          createObjectStore: () => ({}),
+          close: () => {},
+          transaction: (_storeName: string, _mode?: string) => {
+            const tx: {
+              objectStore: () => {
+                put: (value: unknown, key: string) => void
+                get: (key: string) => unknown
+                getAllKeys: () => unknown
+              }
+              oncomplete?: () => void
+              onerror?: () => void
+              onabort?: () => void
+            } = {
+              objectStore: () => ({
+                put: (value: unknown, key: string) => {
+                  data.set(key, value instanceof Uint8Array ? value.slice() : value)
+                  queueMicrotask(() => tx.oncomplete?.())
+                },
+                get: (key: string) => makeRequest(() => {
+                  const value = data.get(key)
+                  return value instanceof Uint8Array ? value.slice() : value
+                }),
+                getAllKeys: () => makeRequest(() => Array.from(data.keys())),
+              }),
+            }
+            return tx
+          },
+        }
+        request.result = db
+        if (created) request.onupgradeneeded?.()
+        request.onsuccess?.()
+      })
+      return request
+    },
+  }
+  vi.stubGlobal('indexedDB', fakeIndexedDb)
+  return stores
+}
+
+describe('IndexedDB NOR backup recovery', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  test('recovers a partially overwritten XBL from the board NOR backup in IndexedDB', async () => {
+    installFakeIndexedDb()
+    const { nor: stockNor, manifest, template, expected } = await fixture()
+    const { xbl } = manifest.variants[0]
+    // Place board-unique data both outside XBL and inside the XBL tail.
+    stockNor[xbl.offset - 4096] = 0x5c
+    stockNor[xbl.offset + template.length + 123] = 0x9e
+    const complete = await prepareUboot(stockNor, manifest, async () => template)
+
+    await saveNorBackup('0xc75a946d', stockNor)
+
+    // Simulate a power cut midway through programming XBL, corrupting stock XBL, device ranges, and XBL tail.
+    const partialNor = stockNor.slice()
+    partialNor.fill(0xff, xbl.offset, xbl.offset + 256)
+    partialNor[xbl.offset + template.length + 123] = 0xff
+    // Saving the partial NOR on retry must not block lookup of the earlier intact stock backup.
+    await saveNorBackup('0xc75a946d', partialNor)
+
+    await expect(prepareUboot(partialNor, manifest, async () => template)).rejects.toThrow(UnsupportedBootFirmwareError)
+
+    const recoveredBackup = await loadNorBackup('0xc75a946d', partialNor, manifest)
+    expect(recoveredBackup).toBeDefined()
+    const repaired = await prepareUboot(partialNor, manifest, async () => template, undefined, recoveredBackup)
+    expect(repaired.writes[0].offset).toBe(xbl.offset)
+    expect(repaired.writes[0].payload.subarray(0, expected.length)).toEqual(expected)
+    expect(repaired.writes[0].payload[template.length + 123]).toBe(0x9e)
+    install(partialNor, repaired.writes)
+    expect(await sha256(partialNor)).toBe(complete.norSha256)
+    expect(repaired.norSha256).toBe(complete.norSha256)
+  })
+
+  test('never applies another board backup when non-XBL NOR regions differ', async () => {
+    installFakeIndexedDb()
+    const { nor: boardA, manifest, template } = await fixture()
+    const { xbl } = manifest.variants[0]
+    boardA[xbl.offset - 4096] = 0x11
+    await saveNorBackup('0x11111111', boardA)
+
+    const boardB = boardA.slice()
+    boardB[xbl.offset - 4096] = 0x22
+    boardB.fill(0xff, xbl.offset, xbl.offset + 256)
+
+    expect(await loadNorBackup('0x22222222', boardB, manifest)).toBeUndefined()
+    await expect(prepareUboot(boardB, manifest, async () => template, undefined, boardA)).rejects.toThrow(UnsupportedBootFirmwareError)
+  })
+
+  test('recovers across Firehose reconnect serial change and already-edited DEVCFG', async () => {
+    installFakeIndexedDb()
+    const { nor: stockNor, manifest, template } = await fixture()
+    const { xbl, devcfg } = manifest.variants[0]
+    stockNor[xbl.offset - 4096] = 0x77
+    const complete = await prepareUboot(stockNor, manifest, async () => template)
+    await saveNorBackup('0xc75a946d', stockNor)
+
+    const partialNor = stockNor.slice()
+    install(partialNor, complete.writes.slice(1)) // DEVCFG already edited.
+    partialNor.fill(0xff, xbl.offset, xbl.offset + 256)
+
+    // Reconnect in Firehose mode reported storage.serial_num instead of Sahara chip serial.
+    const saved = await loadNorBackup('0x001960ef', partialNor, manifest)
+    expect(saved).toBeDefined()
+    const repaired = await prepareUboot(partialNor, manifest, async () => template, undefined, saved)
+    expect(repaired.writes.map((write) => write.offset)).toEqual([xbl.offset])
+    expect(repaired.writes.some((write) => write.offset === devcfg.offset)).toBe(false)
+    install(partialNor, repaired.writes)
+    expect(await sha256(partialNor)).toBe(complete.norSha256)
+  })
 })
 
 // Reference dumps stay outside Git. This opt-in integration test proves that

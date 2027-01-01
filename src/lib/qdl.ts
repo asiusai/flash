@@ -43,10 +43,33 @@ function command(bytes: Uint8Array): number {
 
 class UsbTimeoutError extends Error {}
 
-function timeout<T>(promise: Promise<T>, milliseconds: number): Promise<T> {
+function timeout<T>(promise: Promise<T>, milliseconds: number, signal?: AbortSignal): Promise<T> {
+  if (signal?.aborted) {
+    void promise.catch(() => {})
+    return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error('USB operation aborted'))
+  }
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new UsbTimeoutError(`USB timed out after ${milliseconds} ms`)), milliseconds)
-    promise.then(resolve, reject).finally(() => clearTimeout(timer))
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal?.reason instanceof Error ? signal.reason : new Error('USB operation aborted'))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      reject(new UsbTimeoutError(`USB timed out after ${milliseconds} ms`))
+    }, milliseconds)
+    signal?.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (error) => {
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', onAbort)
+        reject(error)
+      },
+    )
   })
 }
 
@@ -57,7 +80,13 @@ type UsbReadState = {
 
 const usbReadStates = new WeakMap<UsbTransport, UsbReadState>()
 
-async function readWithTimeout(usb: UsbTransport, length: number | undefined, milliseconds: number): Promise<Uint8Array> {
+async function readWithTimeout(
+  usb: UsbTransport,
+  length: number | undefined,
+  milliseconds: number,
+  signal?: AbortSignal,
+): Promise<Uint8Array> {
+  if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('USB read aborted')
   let state = usbReadStates.get(usb)
   if (!state) {
     state = { tainted: false }
@@ -78,9 +107,9 @@ async function readWithTimeout(usb: UsbTransport, length: number | undefined, mi
   )
 
   try {
-    return await timeout(pending, milliseconds)
+    return await timeout(pending, milliseconds, signal)
   } catch (error) {
-    if (error instanceof UsbTimeoutError) state.tainted = true
+    if (error instanceof UsbTimeoutError || signal?.aborted) state.tainted = true
     throw error
   }
 }
@@ -154,7 +183,7 @@ export class SaharaClient {
   async detectMode(): Promise<'sahara' | 'firehose' | 'silent'> {
     let initial: Uint8Array
     try {
-      initial = await readWithTimeout(this.usb, 48, 2000)
+      initial = await readWithTimeout(this.usb, undefined, 2000)
     } catch (error) {
       if (error instanceof UsbTimeoutError) return 'silent'
       throw error
@@ -170,7 +199,7 @@ export class SaharaClient {
     await this.usb.write(packet([SAHARA.RESET_STATE_MACHINE, 0x08]))
     let hello: Uint8Array
     try {
-      hello = await readWithTimeout(this.usb, 48, 3000)
+      hello = await readWithTimeout(this.usb, undefined, 3000)
     } catch (error) {
       if (error instanceof UsbTimeoutError) {
         throw new Error(`Sahara command 0x${unexpectedCommand.toString(16)} left the device in a failed transfer state; re-enter EDL and try again`)
@@ -200,8 +229,10 @@ export class SaharaClient {
       throw new Error('Sahara did not return the chip serial length')
     }
     const length = new DataView(reply.buffer, reply.byteOffset, reply.byteLength).getUint32(12, true)
+    if (length < 4) throw new Error('Sahara returned an invalid chip serial length')
     await this.usb.write(packet([SAHARA.EXECUTE_DATA, 0x0c, 1]))
     const serial = await readWithTimeout(this.usb, length, 2000)
+    if (serial.byteLength < 4) throw new Error('Sahara returned a short chip serial')
     const value = new DataView(serial.buffer, serial.byteOffset, serial.byteLength).getUint32(0, true)
     this.serial = `0x${value.toString(16).padStart(8, '0')}`
   }
@@ -214,7 +245,7 @@ export class SaharaClient {
     console.debug(`Sahara: ${this.serial}, entering image-transfer mode`)
     await this.usb.write(packet([SAHARA.SWITCH_MODE, 0x0c, 3]))
 
-    const hello = await readWithTimeout(this.usb, 48, 2000)
+    const hello = await readWithTimeout(this.usb, undefined, 2000)
     if (command(hello) !== SAHARA.HELLO_REQUEST) throw new Error('Sahara did not return to image-transfer mode')
     await this.hello(0)
 
@@ -251,6 +282,8 @@ export class SaharaClient {
   }
 }
 
+const WRITE_CHUNK_TIMEOUT_MS = 30_000
+
 export class FirehoseClient {
   private readonly maxPayload = 65536
 
@@ -271,7 +304,7 @@ export class FirehoseClient {
     }
   }
 
-  private async waitForResponse(inactivityTimeoutMs = 6000): Promise<string> {
+  private async waitForResponse(inactivityTimeoutMs = 6000, signal?: AbortSignal): Promise<string> {
     let receivedBytes = 0
     let receivedPackets = 0
     let source = ''
@@ -283,7 +316,7 @@ export class FirehoseClient {
     // first abandoned read would consume a delayed response such as a storage erase.
     while (true) {
       try {
-        const chunk = await readWithTimeout(this.usb, undefined, inactivityTimeoutMs)
+        const chunk = await readWithTimeout(this.usb, undefined, inactivityTimeoutMs, signal)
         if (chunk.byteLength === 0) continue
 
         const unexpectedSahara = saharaPacketError(chunk)
@@ -294,7 +327,7 @@ export class FirehoseClient {
         source += decoder.decode(chunk, { stream: true })
 
         const tail = scanFrom > 0 ? source.slice(scanFrom) : source
-        if (/<response\b[^>]*\/>/.test(tail)) {
+        if (/<response\b[^>]*\/>\s*<\/data>/.test(tail)) {
           source += decoder.decode()
           if (receivedPackets > 1) console.debug(`Firehose response received after ${receivedPackets} USB packets (${receivedBytes} bytes)`)
           return source
@@ -302,7 +335,7 @@ export class FirehoseClient {
         const open = source.lastIndexOf('<response')
         scanFrom = open >= 0 ? open : Math.max(0, source.length - 9)
       } catch (error) {
-        if (!(error instanceof UsbTimeoutError)) throw error
+        if (signal?.aborted || !(error instanceof UsbTimeoutError)) throw error
         throw new Error(`Firehose response timed out after ${receivedPackets} packet(s) and ${receivedBytes} byte(s)`)
       }
     }
@@ -311,7 +344,16 @@ export class FirehoseClient {
   private async send(commandBytes: Uint8Array, inactivityTimeoutMs = 6000): Promise<string> {
     // Drain startup logs while submitting the command. The programmer can
     // block its OUT endpoint until the host consumes pending IN traffic.
-    const [reply] = await Promise.all([this.waitForResponse(inactivityTimeoutMs), timeout(this.usb.write(commandBytes), 6000)])
+    const abort = new AbortController()
+    const response = this.waitForResponse(inactivityTimeoutMs, abort.signal).catch((error) => {
+      if (!abort.signal.aborted) abort.abort(error)
+      throw error
+    })
+    const write = timeout(this.usb.write(commandBytes), 6000, abort.signal).catch((error) => {
+      if (!abort.signal.aborted) abort.abort(error)
+      throw error
+    })
+    const [reply] = await Promise.all([response, write])
     return reply
   }
 
@@ -380,20 +422,47 @@ export class FirehoseClient {
       throw new Error(`Firehose refused the write at sector ${startSector}`)
     }
 
+    const abort = new AbortController()
     const write = async () => {
       let written = 0
       while (written < bytes.byteLength) {
+        if (abort.signal.aborted) return
         const chunk = bytes.subarray(written, written + this.maxPayload)
-        await this.usb.write(chunk)
-        await this.usb.write(EMPTY_ZLP)
+        try {
+          await timeout(this.usb.write(chunk), WRITE_CHUNK_TIMEOUT_MS, abort.signal)
+          if (abort.signal.aborted) return
+          await timeout(this.usb.write(EMPTY_ZLP), WRITE_CHUNK_TIMEOUT_MS, abort.signal)
+        } catch (error) {
+          if (!abort.signal.aborted && error instanceof UsbTimeoutError) {
+            throw new Error(`Firehose write timed out at sector ${startSector}`)
+          }
+          throw error
+        }
+        if (abort.signal.aborted) return
         written += chunk.byteLength
         onProgress(written)
       }
     }
     // NOR programming can take much longer than a metadata operation. Drain
     // logs while writing so the programmer cannot block on its IN endpoint.
-    const [end] = await Promise.all([this.waitForResponse(120_000), write()])
-    if (responseAttributes(end).value !== 'ACK') throw new Error(`Firehose failed the write at sector ${startSector}`)
+    const response = this.waitForResponse(120_000, abort.signal)
+      .then((end) => {
+        if (responseAttributes(end).value !== 'ACK') {
+          const error = new Error(`Firehose failed the write at sector ${startSector}`)
+          abort.abort(error)
+          throw error
+        }
+        return end
+      })
+      .catch((error) => {
+        if (!abort.signal.aborted) abort.abort(error)
+        throw error
+      })
+    const writing = write().catch((error) => {
+      if (!abort.signal.aborted) abort.abort(error)
+      throw error
+    })
+    await Promise.all([response, writing])
   }
 
   async read(offset: number, size: number): Promise<Uint8Array> {
@@ -472,6 +541,12 @@ export function targetMatchesStorage(target: StorageTarget, storage: StorageInfo
   return matches && storage.total_blocks > 0 && storage.block_size > 0
 }
 
+function formatSerialNumber(value: unknown): string | undefined {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value === 0) return undefined
+  const unsigned = value < 0 ? value >>> 0 : value
+  return `0x${unsigned.toString(16).padStart(8, '0')}`
+}
+
 export class QdlDevice {
   private readonly usb = new WebUsbTransport()
   private firehose?: FirehoseClient
@@ -488,6 +563,7 @@ export class QdlDevice {
   ) {}
 
   async connect(onConnected?: () => void): Promise<void> {
+    this.serial = 'unknown'
     await this.usb.connect()
     resetUsbReadState(this.usb)
     onConnected?.()
@@ -527,6 +603,10 @@ export class QdlDevice {
     }
     this.firehose = firehose
     this.storage = storage
+    if (this.serial === 'unknown') {
+      const storageSerial = formatSerialNumber(storage.serial_num)
+      if (storageSerial) this.serial = storageSerial
+    }
   }
 
   private get client(): FirehoseClient {
